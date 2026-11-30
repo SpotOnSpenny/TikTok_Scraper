@@ -1,4 +1,5 @@
 # Python Standard Library Dependencies
+import argparse
 import datetime
 import json
 import os
@@ -18,7 +19,7 @@ from tiktok_scraper.Core.global_vars import monitoring_data
 from tiktok_scraper.Core.selenium_utils import start_webdriver, search_for_ad
 from tiktok_scraper.Core.processing import process_ad, finish_processing
 from tiktok_scraper.Core.logger import start_logging
-from tiktok_scraper.Core import collector
+from tiktok_scraper.Core import collector, runlog
 from tiktok_scraper.Core.collector import find_ad, capture_ad, process_ads
 from tiktok_scraper.Core.impression import ImpressionLog
 from tiktok_scraper.Core.phone import choose_phone
@@ -49,12 +50,33 @@ def current_commit(repo_dir):
     except Exception:
         return None
 
-def scrape_tiktok(interface="web"):
-    # interface is "web" (browser), "mobile" (BlueStacks window) or "phone" (Android phone over adb)
+DEMOGRAPHICS = ["4M", "4F", "7F", "6M", "9F", "10M", "18M", "18F"]
+# How the program ends, for whatever started it: 0 the time was up or the operator stopped it,
+# 1 an error that starting again might get past, 2 a wrong or missing setting
+BAD_SETTINGS = 2
+
+def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, serial=None, end_time=None, unattended=False):
+    # interface is "web" (browser), "mobile" (BlueStacks window) or "phone" (Android phone over adb).
+    # hours, city and demographic are asked for at the keyboard when they are not given. end_time (a
+    # datetime) can be given in place of hours. serial picks one of several phones. unattended means
+    # nobody is at the keyboard: nothing is asked, and anything missing ends the program instead.
     if interface not in ["web", "mobile", "phone"]:
         print("Interface must be web, mobile or phone.")
-        quit(1)
+        quit(BAD_SETTINGS)
     app_interface = interface in ["mobile", "phone"]
+    if unattended:
+        problems = []
+        if interface != "phone":
+            problems.append("only the phone interface can run unattended")
+        if hours is None and end_time is None:
+            problems.append("the hours (or an end time) must be given")
+        if not city:
+            problems.append("the city must be given")
+        if not demographic:
+            problems.append("the demographic must be given")
+        if problems:
+            print("Cannot run unattended: " + "; ".join(problems) + ".")
+            quit(BAD_SETTINGS)
 
     # TODO - add support for custom output directory via environment variable
     # TODO - make console portion of CLI prettier and more user friendly
@@ -86,15 +108,24 @@ def scrape_tiktok(interface="web"):
         s3_client = boto3.client("s3")
 
     # Initialize the scraper with user input
-    valid_time = False
-    while not valid_time:
-        input_time = input("Please enter the time in hours you would like to scrape TikTok for ads: ")
-        if input_time.isdigit() and int(input_time) > 0:
-            valid_time = True
-            input_time = int(input_time)
-        else:
-            print("Invalid time entered, please enter a valid number of hours as a digit.")
-    end_time = datetime.datetime.now() + datetime.timedelta(hours=input_time)
+    if end_time is not None:
+        input_time = round((end_time - datetime.datetime.now()).total_seconds() / 3600, 3)
+    elif hours is not None:
+        if hours <= 0:
+            print("The hours must be more than zero.")
+            quit(BAD_SETTINGS)
+        input_time = hours
+    else:
+        valid_time = False
+        while not valid_time:
+            input_time = input("Please enter the time in hours you would like to scrape TikTok for ads: ")
+            if input_time.isdigit() and int(input_time) > 0:
+                valid_time = True
+                input_time = int(input_time)
+            else:
+                print("Invalid time entered, please enter a valid number of hours as a digit.")
+    if end_time is None:
+        end_time = datetime.datetime.now() + datetime.timedelta(hours=input_time)
 
     # Start the webdriver and allow the user to login
     if interface == "web":
@@ -111,7 +142,11 @@ def scrape_tiktok(interface="web"):
         print("If that is a VPN or not where you are, stop and switch the VPN off: TikTok serves no ads through one.")
     else:
         print("Could not look up this connection's public address; the session will record the typed location only.")
-    vpn_inted = False
+    vpn = clean_location(city or "")
+    if city is not None and vpn == "":
+        print("The city must contain letters or numbers.")
+        quit(BAD_SETTINGS)
+    vpn_inted = vpn != ""
     while vpn_inted is False:
         vpn = clean_location(input("Please enter the city this collection is running from, and hit enter to continue."))
         if vpn != "":
@@ -130,15 +165,26 @@ def scrape_tiktok(interface="web"):
             hwnd = find_bluestacks_window(window_name)
         device = BlueStacksDevice(hwnd)
     elif interface == "phone":
-        print("Please plug in the phone with USB debugging switched on, unlock it and open the TikTok app.")
-        device = None
+        # Look for the phone straight away. Unattended, it is either there or the program ends, to be
+        # started again later; with someone at the keyboard, they are asked to get it ready.
+        device = choose_phone(serial, ask=not unattended)
+        if device is None and unattended:
+            runlog.record(output_dir, "session_not_started", reason="no phone ready", interface=interface, serial=serial)
+            quit(1)
+        if device is None:
+            print("Please plug in the phone with USB debugging switched on, unlock it and open the TikTok app.")
         while device is None:
             input("Hit enter when the phone is ready.")
-            device = choose_phone()
-    demographic_logged_in = False
+            device = choose_phone(serial)
+    if demographic is not None and demographic.upper() not in DEMOGRAPHICS:
+        print(f"The demographic must be one of {', '.join(DEMOGRAPHICS)}.")
+        quit(BAD_SETTINGS)
+    demographic_logged_in = demographic is not None
+    if demographic_logged_in:
+        print("Scraping TikTok under the demographic: " + demographic)
     while demographic_logged_in is False:
         demographic = input("Please log in with a TikTok account, enter the demographic of the account, and hit enter to continue.")
-        if demographic.upper() in ["4M", "4F", "7F", "6M", "9F", "10M", "18M", "18F"]:
+        if demographic.upper() in DEMOGRAPHICS:
             print("Scraping TikTok under the demographic: " + demographic)
             demographic_logged_in = True
         else:
@@ -163,23 +209,31 @@ def scrape_tiktok(interface="web"):
         session_dir = os.path.join(output_dir, session_id)
         os.mkdir(session_dir)
         pandas.DataFrame(columns=["Ad ID", "Demographic", "Location", "FPS", "Found At Index"]).to_csv(os.path.join(session_dir, "Data Key.csv"), index=False)
+        session_record = {
+            "session_id": session_id,
+            "started_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "planned_hours": input_time,
+            "planned_end": end_time.astimezone().isoformat(timespec="seconds"),
+            "interface": interface,
+            "demographic": demographic,
+            "location": vpn,
+            "network": network,
+            "collector_commit": current_commit(src_dir),
+            "screen_reader": collector.SCREEN_READER,
+            "ocr_engine": collector.engine_name(),
+            "reads_per_video": collector.READS_PER_VIDEO,
+            "uploads": collector.uploads_enabled(),
+            "dwell_seconds": collector.DWELL_SECONDS,
+            "unattended": unattended,
+            "device": device_details
+        }
         with open(os.path.join(session_dir, "session.json"), "w", encoding="utf-8") as file:
-            json.dump({
-                "session_id": session_id,
-                "started_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-                "planned_hours": input_time,
-                "interface": interface,
-                "demographic": demographic,
-                "location": vpn,
-                "network": network,
-                "collector_commit": current_commit(src_dir),
-                "screen_reader": collector.SCREEN_READER,
-                "ocr_engine": collector.engine_name(),
-                "reads_per_video": collector.READS_PER_VIDEO,
-                "uploads": collector.uploads_enabled(),
-                "dwell_seconds": collector.DWELL_SECONDS,
-                "device": device_details
-            }, file, indent=1)
+            json.dump(session_record, file, indent=1)
+        # One line in the run log for the start; the matching line for the end is written however it ends
+        runlog.record(output_dir, "session_start", session_id=session_id, interface=interface, demographic=demographic, location=vpn,
+                      device=device_details.get("serial") or device_details.get("window_title"), model=device_details.get("model"),
+                      tiktok_version=device_details.get("tiktok_version"), collector_commit=session_record["collector_commit"],
+                      planned_end=session_record["planned_end"], unattended=unattended)
         impression_log = ImpressionLog(session_dir, session_id, {"demographic": demographic, "location": vpn})
         print("Session folder: " + session_dir)
         if not collector.uploads_enabled():
@@ -212,8 +266,13 @@ def scrape_tiktok(interface="web"):
         quit(1)
 
     # Recursively scroll TikTok looking for ads until the designated time is up
+    end_reason = "error: the program stopped without saying why"
     try:
         while datetime.datetime.now() < end_time:
+            if app_interface and error_event.is_set():
+                # The uploader has stopped. Ending here lets the session be started again with a working one,
+                # in place of hours of recordings piling up on this computer
+                raise RuntimeError("the uploader stopped after an error (see the message above)")
             if interface == "web":
                 search_for_ad(driver)
                 process_ad(driver, output_dir, data_lock, processing_queue)
@@ -221,7 +280,9 @@ def scrape_tiktok(interface="web"):
                 # find_ad comes back without an ad when the time is up
                 if find_ad(device, impression_log, stop_at=end_time.timestamp()):
                     capture_ad(device, session_dir, data_lock, processing_queue, impression_log)
+        end_reason = "completed"
     except KeyboardInterrupt:
+        end_reason = "stopped by operator"
         print("Keyboard interrupt detected. Exiting...")
         # Close the last row now, so its end time is the moment of stopping and not when the other threads finish
         if impression_log is not None:
@@ -231,6 +292,7 @@ def scrape_tiktok(interface="web"):
         logging_thread.join()
         quit(0)
     except Exception as e:
+        end_reason = f"error: {type(e).__name__}: {e}"
         print(e)
         print("An error occurred while scraping TikTok. Exiting...")
         error_event.set()
@@ -242,6 +304,20 @@ def scrape_tiktok(interface="web"):
         if impression_log is not None:
             impression_log.close("session_end")
         if app_interface:
+            # The end of the session goes in the run log and in the session's own record, whatever ended it
+            ending = {
+                "ended_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "end_reason": end_reason,
+                "videos": monitoring_data["videos_watched"],
+                "ads": monitoring_data["ads_found"]
+            }
+            try:
+                runlog.record(output_dir, "session_end", session_id=session_id, reason=end_reason, videos=ending["videos"], ads=ending["ads"])
+                session_record.update(ending)
+                with open(os.path.join(session_dir, "session.json"), "w", encoding="utf-8") as file:
+                    json.dump(session_record, file, indent=1)
+            except Exception as e:
+                print(e)
             try:
                 device.close()
             except Exception as e:
@@ -259,5 +335,23 @@ def scrape_tiktok(interface="web"):
 
 # Test code below
 if __name__ == '__main__':
-    interface = input("Please enter the interface you would like to use (web/mobile/phone): ")
-    scrape_tiktok(interface)
+    # With nothing on the command line everything is asked at the keyboard, as before. Settings given
+    # here are not asked for; with --unattended nothing is asked at all (see supervise.py).
+    parser = argparse.ArgumentParser(description="Collect TikTok ads")
+    parser.add_argument("--interface", choices=["web", "mobile", "phone"], default=None)
+    parser.add_argument("--hours", type=float, default=None, help="how long to collect for")
+    parser.add_argument("--until", default=None, help="when to stop, as a date and time such as 2026-12-01T15:30:00, in place of --hours")
+    parser.add_argument("--city", default=None, help="the city the collector is physically in")
+    parser.add_argument("--demographic", default=None, help="the demographic of the logged-in account: " + ", ".join(DEMOGRAPHICS))
+    parser.add_argument("--serial", default=None, help="which phone, when several are plugged in (see adb devices)")
+    parser.add_argument("--unattended", action="store_true", help="ask nothing; stop if a setting is missing or no phone is ready")
+    args = parser.parse_args()
+    interface = args.interface or input("Please enter the interface you would like to use (web/mobile/phone): ")
+    until = None
+    if args.until:
+        try:
+            until = datetime.datetime.fromisoformat(args.until)
+        except ValueError:
+            print("--until must be a date and time such as 2026-12-01T15:30:00.")
+            quit(BAD_SETTINGS)
+    scrape_tiktok(interface, hours=args.hours, city=args.city, demographic=args.demographic, serial=args.serial, end_time=until, unattended=args.unattended)

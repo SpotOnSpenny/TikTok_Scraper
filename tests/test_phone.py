@@ -104,6 +104,21 @@ def raw_screenshot(width, height, header_bytes=16, pixel_format=1):
     return header + pixels.tobytes()
 
 
+def test_choose_phone_by_serial_or_its_last_characters(adb):
+    adb.answers["devices"] = b"List of devices attached\nAAAA1111\tdevice\nBBBB2222\tdevice\n"
+    assert phone.choose_phone("BBBB2222").serial == "BBBB2222"
+    assert phone.choose_phone("1111").serial == "AAAA1111"
+    assert phone.choose_phone("CCCC3333") is None
+
+
+def test_choose_phone_does_not_ask_when_nobody_is_there(adb, monkeypatch):
+    adb.answers["devices"] = b"List of devices attached\nAAAA1111\tdevice\nBBBB2222\tdevice\n"
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("nobody should be asked"))
+    assert phone.choose_phone(ask=False) is None
+    adb.answers["devices"] = b"List of devices attached\nAAAA1111\tdevice\n"
+    assert phone.choose_phone(ask=False).serial == "AAAA1111"
+
+
 @pytest.mark.parametrize("header_bytes", [12, 16])
 def test_read_frame_uses_the_uncompressed_screenshot(adb, header_bytes):
     adb.answers["screencap"] = raw_screenshot(108, 240, header_bytes)

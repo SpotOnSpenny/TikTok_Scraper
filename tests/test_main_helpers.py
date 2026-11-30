@@ -50,3 +50,17 @@ def test_public_network_is_none_when_the_lookup_fails(main, monkeypatch):
         raise OSError("no network")
     monkeypatch.setattr(main.urllib.request, "urlopen", offline)
     assert main.public_network() is None
+
+
+@pytest.mark.parametrize("settings, message", [
+    (dict(interface="mobile", hours=1, city="calgary", demographic="18M"), "only the phone interface"),
+    (dict(interface="phone", city="calgary", demographic="18M"), "the hours"),
+    (dict(interface="phone", hours=1, demographic="18M"), "the city"),
+    (dict(interface="phone", hours=1, city="calgary"), "the demographic"),
+])
+def test_unattended_run_ends_at_once_when_a_setting_is_missing(main, capsys, monkeypatch, settings, message):
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nobody should be asked"))
+    with pytest.raises(SystemExit) as stopped:
+        main.scrape_tiktok(unattended=True, **settings)
+    assert stopped.value.code == main.BAD_SETTINGS
+    assert message in capsys.readouterr().out

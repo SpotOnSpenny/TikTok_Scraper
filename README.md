@@ -11,6 +11,7 @@ recommended.
 - [What you need](#what-you-need)
 - [One-time setup](#one-time-setup)
 - [Running a collection](#running-a-collection)
+- [Running unattended](#running-unattended)
 - [What a session produces](#what-a-session-produces)
 - [Quick test run](#quick-test-run)
 - [Settings](#settings)
@@ -160,6 +161,42 @@ Leave the other lines empty to use the defaults. They are explained under [Setti
 The computer's mouse and keyboard are free to use while the phone route runs. It is built so that
 several phones can run at once, each from its own terminal, though that has not been tried yet.
 
+## Running unattended
+
+For long runs with nobody watching, start the collector through the supervisor. It asks nothing,
+and if the collector stops with an error (the phone dropped off USB, an upload failed, something
+crashed) it waits and starts it again until the hours are up. From the `src` folder:
+
+```
+python -m tiktok_scraper.Core.supervise --hours 2 --city calgary --demographic 18M
+```
+
+Add `--serial <serial>` when several phones are plugged in (`adb devices` lists them; the last
+few characters are enough). Ctrl+C stops the collector and the supervisor together.
+
+- After a failure it waits 30 seconds, then 60, 120, 240 and at most 300, before starting again.
+- A restarted session stops at the original end time; it does not get a fresh set of hours.
+- After more than six failures in an hour it gives up.
+- It does not restart when a setting is wrong (an unknown demographic, for example).
+
+Every start, stop and restart is written to `src/Output/run_log.jsonl`, one line each, with the
+time, the session, why it ended and how many videos and ads it had seen. That file is the place
+to look to see whether the collector was running at a given time:
+
+```python
+import pandas
+runs = pandas.read_json("src/Output/run_log.jsonl", lines=True)
+```
+
+The collector itself also takes its settings on the command line, which skips the questions:
+
+```
+python -m tiktok_scraper.Core.main --interface phone --hours 2 --city calgary --demographic 18M
+```
+
+The phone must have no screen lock for unattended running: if it locks, the collector cannot
+get back in.
+
 ## What a session produces
 
 Each run creates one folder in `src/Output`, named with the start time, demographic, city and
@@ -170,7 +207,7 @@ the last four characters of the phone's serial number. It contains:
 | `impressions.jsonl` | One line per video: when it appeared and was left, how long it was on screen, the account and caption that were read, whether it was an ad and which label showed it, the swipe, and how the screen was read |
 | `frames/` | One screenshot per video, numbered to match the log |
 | `Data Key.csv` | One line per ad that was recorded |
-| `session.json` | The phone model, Android and TikTok versions, the location and public network, the settings used, and the version of the collector |
+| `session.json` | The phone model, Android and TikTok versions, the location and public network, the settings used, the version of the collector, and when and why the session ended |
 
 Recorded ads are uploaded to the S3 bucket as `<time>_<demographic>_<city>.mp4` and then removed
 from the computer. If an upload fails, the recording stays in the session folder.
@@ -244,8 +281,9 @@ The run is not affected; only the Papertrail messages are.
 affected; no Papertrail messages are sent.
 
 **"An error occurred while processing the ad".** An upload failed, usually because of a wrong
-AWS key or bucket name in `src/.env`. The collector keeps logging videos, but uploads stop for
-the rest of the session. The recordings are still in the session folder.
+AWS key or bucket name in `src/.env`. The session ends once the video on screen is finished, so
+that recordings do not pile up unsent; under the supervisor it is then started again. The
+recordings that were not uploaded stay in the session folder.
 
 **`git pull` says there is no tracking information.** Run `git pull origin per-impression-log`.
 

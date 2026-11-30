@@ -429,9 +429,10 @@ def capture_ad(device, output_dir, data_lock, job_queue, impression_log):
         leave_video(device, impression_log)
     except Exception as e:
         print(e)
-        print("An error occurred while capturing the ad. Exiting...")
+        print("An error occurred while capturing the ad.")
         traceback.print_exc()
-        quit(1)
+        # Passed on so that the session ends in one place, where the reason is written down
+        raise
 
 
 def uploads_enabled():
@@ -442,9 +443,12 @@ def uploads_enabled():
 
 # TODO we need to process this later for things like the Caption text and the length
 def process_ads(stop_event, error_event, keystroke_event, job_queue, output_dir):
-    while not stop_event.is_set() and not error_event.is_set() and not keystroke_event.is_set():
+    while not error_event.is_set():
+        # When the session is over, finish the ads already recorded before stopping
+        if (stop_event.is_set() or keystroke_event.is_set()) and job_queue.empty():
+            break
         try:
-            ad_info = job_queue.get(block=True, timeout=30)
+            ad_info = job_queue.get(block=True, timeout=2)
             ad_id = f"{ad_info['found_at_time']}_{ad_info['demographic']}_{ad_info['location']}"
             ad_folder = os.path.join(output_dir, ad_info["folder_name"])
             if ad_info.get("video_path"):

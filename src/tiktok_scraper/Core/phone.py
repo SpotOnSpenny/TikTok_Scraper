@@ -100,16 +100,27 @@ def list_phones():
     return phones
 
 
-def choose_phone():
-    # Asks which phone to use when more than one is connected. Returns a PhoneDevice, or None.
+def choose_phone(serial=None, ask=True):
+    # Returns a PhoneDevice for the phone to use, or None if there is none ready.
+    # serial picks a phone by its serial number (or the end of it). Without one, a single connected
+    # phone is used; with several, the person is asked, unless ask is False.
     phones = list_phones()
     if len(phones) == 0:
         print("No phone found. Plug it in with USB debugging switched on and try again.")
         return None
-    for index, (serial, state) in enumerate(phones):
-        print(f"{index} - Phone found: {serial} ({state})")
+    for index, (found, state) in enumerate(phones):
+        print(f"{index} - Phone found: {found} ({state})")
     index = 0
-    if len(phones) > 1:
+    if serial:
+        matches = [position for position, (found, _) in enumerate(phones) if found == serial or found.endswith(serial)]
+        if len(matches) != 1:
+            print(f"Phone {serial} is not connected." if not matches else f"More than one phone ends in {serial}.")
+            return None
+        index = matches[0]
+    elif len(phones) > 1:
+        if not ask:
+            print("Several phones are connected. Say which one with its serial number.")
+            return None
         answer = input("Which phone should be used? (Enter its index): \n")
         if not answer.isdigit() or int(answer) > len(phones) - 1:
             print("Phone not found. Please try again.")

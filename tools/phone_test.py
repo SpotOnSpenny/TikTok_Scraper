@@ -1,21 +1,19 @@
 # Python Standard Library Dependencies
-import _thread
 import argparse
-import builtins
 import collections
+import datetime
 import glob
 import json
 import os
 import statistics
 import sys
-import threading
 
 #######################################################################################
 #                                        Notes:                                       #
 #######################################################################################
 # A short, hands-off test run of the collector on a connected phone, followed by a summary
-# of what it logged. It answers the collector's questions itself and stops after the given
-# number of minutes, the same way Ctrl+C would. Recorded ads are kept on this computer and
+# of what it logged. It gives the collector its settings itself, and the collector stops when the
+# given number of minutes is up. Recorded ads are kept on this computer and
 # NOT uploaded to S3 unless --upload is given.
 #
 #   python tools/phone_test.py                      (3 minutes)
@@ -77,6 +75,7 @@ if __name__ == '__main__':
     parser.add_argument("--dwell", type=float, default=None, help="seconds each video is watched (default: the setting in src/.env, else 5)")
     parser.add_argument("--engine", choices=["rapidocr", "easyocr"], default=None)
     parser.add_argument("--reader", choices=["ocr", "ui"], default=None)
+    parser.add_argument("--serial", default=None, help="which phone, when several are plugged in")
     parser.add_argument("--upload", action="store_true", help="upload recorded ads to S3 (off by default for tests)")
     parser.add_argument("--summary-only", action="store_true", help="only summarise the latest session")
     args = parser.parse_args()
@@ -103,31 +102,15 @@ if __name__ == '__main__':
                 print("Seen but not ready: " + ", ".join(waiting))
             sys.exit(1)
 
-        # Answer the collector's questions: hours, city, "is the phone ready", demographic.
-        # A question about which phone to use (when several are plugged in) is passed to the person.
-        answers = collections.deque(["1", args.city, "", args.demographic])
-        ask = builtins.input
-
-        def answer(prompt=""):
-            if "Which phone" in prompt:
-                return ask(prompt)
-            reply = answers.popleft() if answers else ""
-            print(f"{prompt}{reply}")
-            return reply
-        builtins.input = answer
-
-        # Stop the run the way Ctrl+C would, so the last row is written and everything shuts down cleanly
-        timer = threading.Timer(args.minutes * 60, _thread.interrupt_main)
-        timer.daemon = True
-        timer.start()
+        # The collector is given its settings directly and stops by itself when the minutes are up
         from tiktok_scraper.Core.main import scrape_tiktok
         try:
-            scrape_tiktok("phone")
+            scrape_tiktok(
+                "phone", city=args.city, demographic=args.demographic, serial=args.serial,
+                end_time=datetime.datetime.now() + datetime.timedelta(minutes=args.minutes)
+            )
         except SystemExit:
             pass
-        finally:
-            timer.cancel()
-            builtins.input = ask
 
     session = latest_session()
     if session is None:
