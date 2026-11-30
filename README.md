@@ -26,7 +26,8 @@ recommended.
 - A Wi-Fi network for the phone. The USB cable carries commands only, not internet.
 - A TikTok account for the phone to be logged into.
 - An AWS access key that can write to the S3 bucket the ads are uploaded to.
-- No VPN, on the phone or the computer. TikTok serves no ads through one.
+- No VPN on the phone. TikTok serves no ads through one. (TikTok only sees the phone's connection, so a
+  VPN on the computer does not matter for the phone route.)
 
 ## One-time setup
 
@@ -119,8 +120,10 @@ Leave the other lines empty to use the defaults. They are explained under [Setti
 
 ## Running a collection
 
-1. Turn off any VPN on the computer and the phone.
-2. Plug in the phone, unlock it, and open TikTok on the **For You** feed.
+1. Turn off any VPN on the phone.
+2. Plug in the phone. It can be asleep or on its home screen: the collector wakes it, clears the
+   lock screen (there must be no passcode), closes TikTok if it is open and starts it afresh on the
+   **For You** feed, and turns away TikTok's opening pop-ups.
 3. Open Miniforge Prompt, go to the repository, and activate the environment:
    ```
    conda activate tiktok-scraper
@@ -146,8 +149,8 @@ Leave the other lines empty to use the defaults. They are explained under [Setti
    | Hit enter when the phone is ready | Press Enter. If several phones are plugged in, it then asks which one |
    | Demographic of the account | One of `4M`, `4F`, `7F`, `6M`, `9F`, `10M`, `18M`, `18F` |
 
-   Before the city question, the collector prints where the internet connection appears to be.
-   If that is not where you are, a VPN is on: stop and switch it off.
+   Once the phone is found, the collector prints where the phone's internet connection appears
+   to be. If that is not where the phone is, a VPN is on: stop and switch it off on the phone.
 
 7. **Leave it running.** Do not touch the phone. The console prints one line per video:
    - `No ad found at index: 12 (2 reads, 5.3s)` for an ordinary video, which is then swiped away.
@@ -155,7 +158,7 @@ Leave the other lines empty to use the defaults. They are explained under [Setti
    - `Swipe not confirmed ..., swiping again` when a swipe did not change the video.
 
 8. **Stopping.** The collector stops by itself when the hours are up, after finishing the video
-   or ad that is on screen. To stop early, press **Ctrl+C** once and wait: it finishes the log
+   or ad that is on screen. It then closes TikTok and turns the phone's screen off. To stop early, press **Ctrl+C** once and wait: it finishes the log
    and the uploads, which can take up to 30 seconds.
 
 The computer's mouse and keyboard are free to use while the phone route runs. It is built so that
@@ -207,7 +210,7 @@ the last four characters of the phone's serial number. It contains:
 | `impressions.jsonl` | One line per video: when it appeared and was left, how long it was on screen, the account and caption that were read, whether it was an ad and which label showed it, the swipe, and how the screen was read |
 | `frames/` | One screenshot per video, numbered to match the log |
 | `Data Key.csv` | One line per ad that was recorded |
-| `session.json` | The phone model, Android and TikTok versions, the location and public network, the settings used, the version of the collector, and when and why the session ended |
+| `session.json` | The phone model, Android and TikTok versions, the location, the phone's public network (and the computer's, separately), the settings used, the version of the collector, and when and why the session ended |
 
 Recorded ads are uploaded to the S3 bucket as `<time>_<demographic>_<city>.mp4` and then removed
 from the computer. If an upload fails, the recording stays in the session folder.
@@ -222,7 +225,7 @@ log = pandas.read_json("src/Output/<session folder>/impressions.jsonl", lines=Tr
 ## Quick test run
 
 To check everything works without answering questions or uploading anything, run this from the
-repository folder (not `src`), with the phone ready as above:
+repository folder (not `src`), with the phone plugged in:
 
 ```
 python tools/phone_test.py --minutes 3
@@ -267,7 +270,7 @@ internet, check its date and time are set automatically, and that the network do
 sign-in page. The computer can also share its connection: Settings > Network & internet >
 Mobile hotspot.
 
-**No ads appear at all.** Check for a VPN on the phone or the computer. A brand new account can
+**No ads appear at all.** Check for a VPN on the phone. A brand new account can
 also see no ads for its first hours or days.
 
 **"RapidOCR could not start, so EasyOCR is being used instead".** The collector carries on with
@@ -287,9 +290,15 @@ recordings that were not uploaded stay in the session folder.
 
 **`git pull` says there is no tracking information.** Run `git pull origin per-impression-log`.
 
+**"The phone is locked and could not be opened".** The phone has a PIN, pattern or password.
+Set its screen lock to None (Settings > Security > Screen lock); the collector does not, and
+should not, get past a passcode.
+
 **The collector keeps printing "Swipe not confirmed".** Something on the phone is blocking the
-feed, such as a pop-up. After five failed swipes the collector presses back and refreshes the
-feed by itself. If it does not recover, dismiss the pop-up on the phone by hand.
+feed, such as a pop-up. After five failed swipes the collector looks for a button that turns the
+pop-up away ("Don't allow", "Not now", "Skip" and the like) and taps it; if there is none it
+presses back to refresh the feed. It never taps a button that agrees to something. If it does
+not recover, dismiss the pop-up on the phone by hand.
 
 ## Other interfaces
 

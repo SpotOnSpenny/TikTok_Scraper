@@ -136,12 +136,15 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
             quit(1)
     # Collection runs on the local connection: through a VPN TikTok serves no ads. The location is where
     # the collector physically is, and the public IP address is looked up so the record does not rest on typing.
+    # With a phone, the connection that matters is the phone's own, looked up once the phone is chosen below.
     network = public_network()
-    if network:
-        print(f"This connection's public address is in {network.get('city')}, {network.get('region')}, {network.get('country')} ({network.get('org')}).")
-        print("If that is a VPN or not where you are, stop and switch the VPN off: TikTok serves no ads through one.")
-    else:
-        print("Could not look up this connection's public address; the session will record the typed location only.")
+    computer_network = None
+    if interface != "phone":
+        if network:
+            print(f"This connection's public address is in {network.get('city')}, {network.get('region')}, {network.get('country')} ({network.get('org')}).")
+            print("If that is a VPN or not where you are, stop and switch the VPN off: TikTok serves no ads through one.")
+        else:
+            print("Could not look up this connection's public address; the session will record the typed location only.")
     vpn = clean_location(city or "")
     if city is not None and vpn == "":
         print("The city must contain letters or numbers.")
@@ -176,6 +179,15 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
         while device is None:
             input("Hit enter when the phone is ready.")
             device = choose_phone(serial)
+        # TikTok sees the phone's connection, which need not be this computer's (the phone is on its own
+        # Wi-Fi). Record the phone's as the session's network and keep the computer's beside it.
+        computer_network = network
+        network = device.public_network()
+        if network:
+            print(f"The phone's public address is in {network.get('city')}, {network.get('region')}, {network.get('country')} ({network.get('org')}).")
+            print("If that is a VPN or not where the phone is, stop and switch the VPN off on the phone: TikTok serves no ads through one.")
+        else:
+            print("Could not look up the phone's public address; the session will record the typed location only.")
     if demographic is not None and demographic.upper() not in DEMOGRAPHICS:
         print(f"The demographic must be one of {', '.join(DEMOGRAPHICS)}.")
         quit(BAD_SETTINGS)
@@ -201,7 +213,14 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
     # Start the session folder and the per-impression log: one row and one stored frame per video
     impression_log = None
     if app_interface:
-        device.prepare()
+        try:
+            # Wakes the phone, clears its lock screen and starts TikTok afresh
+            device.prepare()
+        except Exception as e:
+            print(e)
+            print("The device could not be made ready. Exiting...")
+            runlog.record(output_dir, "session_not_started", reason=f"{type(e).__name__}: {e}", interface=interface, serial=serial)
+            quit(1)
         device_details = device.describe()
         session_id = f"{datetime.datetime.now():%Y%m%dat%H%M%S}_{demographic}_{vpn}"
         if device_details.get("serial"):
@@ -218,6 +237,7 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
             "demographic": demographic,
             "location": vpn,
             "network": network,
+            "computer_network": computer_network,
             "collector_commit": current_commit(src_dir),
             "screen_reader": collector.SCREEN_READER,
             "ocr_engine": collector.engine_name(),

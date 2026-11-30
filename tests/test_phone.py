@@ -55,9 +55,15 @@ class FakeStream:
 
 @pytest.fixture
 def adb(monkeypatch):
-    fake = FakeAdb()
+    # A phone that is unlocked, has TikTok installed, and shows it in front once started
+    fake = FakeAdb({
+        "pm path com.zhiliaoapp.musically": b"package:/data/app/tiktok/base.apk\n",
+        "grep mCurrentFocus": b"  mCurrentFocus=Window{ab03802 u0 com.zhiliaoapp.musically/com.ss.android.ugc.aweme.splash.SplashActivity}\n",
+        "grep isKeyguardShowing": b"    isKeyguardShowing=false\n",
+    })
     monkeypatch.setattr(phone.subprocess, "run", fake)
     monkeypatch.setattr(phone, "ScreenStream", FakeStream)
+    monkeypatch.setattr(phone.time, "sleep", lambda seconds: None)
     monkeypatch.delenv("ADB_PATH", raising=False)
     monkeypatch.delenv("PHONE_STREAM", raising=False)
     return fake
@@ -172,6 +178,7 @@ def test_refresh_presses_back_and_trim_does_nothing(adb):
     assert adb.calls == []
     device.refresh()
     assert adb.calls[-1][-1] == "input keyevent KEYCODE_BACK"
+    assert not any("monkey" in call[-1] for call in adb.calls)
 
 
 def test_record_ad_records_copies_and_cleans_up(adb, tmp_path):
@@ -188,13 +195,95 @@ def test_record_ad_records_copies_and_cleans_up(adb, tmp_path):
     ]
 
 
-def test_prepare_and_close_set_stay_awake(adb):
+def shell_commands(adb):
+    return [call[-1] for call in adb.calls if call[2] == "shell"]
+
+
+def test_prepare_wakes_the_phone_and_starts_tiktok_afresh(adb):
     adb.answers["wm size"] = b"Physical size: 1080x2280\n"
     device = phone.PhoneDevice("R58M12ABCDE")
     device.prepare()
-    device.close()
-    assert [call[-1] for call in adb.calls] == ["input keyevent KEYCODE_WAKEUP", "svc power stayon true", "wm dismiss-keyguard", "wm size", "svc power stayon false"]
+    commands = shell_commands(adb)
+    assert commands[:2] == ["input keyevent KEYCODE_WAKEUP", "svc power stayon true"]
+    assert "am force-stop com.zhiliaoapp.musically" in commands
+    start = commands.index("monkey -p com.zhiliaoapp.musically -c android.intent.category.LAUNCHER 1")
+    assert commands.index("am force-stop com.zhiliaoapp.musically") < start
     assert device.size == (1080, 2280)
+    # The live picture is only started once TikTok is in front
+    assert device.stream.events == ["start"]
+
+
+def test_close_closes_the_app_and_turns_the_screen_off(adb):
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    adb.calls.clear()
+    device.close()
+    assert shell_commands(adb) == ["am force-stop com.zhiliaoapp.musically", "input keyevent KEYCODE_HOME", "svc power stayon false", "input keyevent KEYCODE_SLEEP"]
+    assert device.stream.events == ["start", "stop"]
+
+
+def test_close_tries_every_step_even_when_the_phone_has_stopped_answering(adb):
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    adb.calls.clear()
+    adb.answers["am force-stop"] = RuntimeError("device offline")
+    with pytest.raises(RuntimeError):
+        device.close()
+    assert shell_commands(adb)[-1] == "input keyevent KEYCODE_SLEEP"
+
+
+def test_a_lock_screen_without_a_passcode_is_cleared(adb):
+    adb.answers["wm size"] = b"Physical size: 1080x2280\n"
+    showing = [b"    isKeyguardShowing=true\n", b"    isKeyguardShowing=false\n"]
+    real = adb.__call__
+
+    def answer(command, capture_output=True, timeout=None):
+        if "isKeyguardShowing" in " ".join(command):
+            adb.answers["grep isKeyguardShowing"] = showing.pop(0) if len(showing) > 1 else showing[0]
+        return real(command, capture_output, timeout)
+    phone.subprocess.run = answer
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    assert "wm dismiss-keyguard" in shell_commands(adb)
+
+
+def test_a_passcode_lock_stops_the_run_with_a_plain_message(adb):
+    adb.answers["grep isKeyguardShowing"] = b"    isKeyguardShowing=true\n"
+    device = phone.PhoneDevice("R58M12ABCDE")
+    with pytest.raises(RuntimeError, match="Set its screen lock to None"):
+        device.prepare()
+    # TikTok is not started behind a locked screen
+    assert not any("monkey" in command for command in shell_commands(adb))
+
+
+def test_prepare_says_so_when_tiktok_is_not_installed(adb):
+    del adb.answers["pm path com.zhiliaoapp.musically"]
+    with pytest.raises(RuntimeError, match="TikTok is not installed"):
+        phone.PhoneDevice("R58M12ABCDE").prepare()
+
+
+def test_prepare_gives_up_if_tiktok_never_comes_to_the_front(adb):
+    adb.answers["grep mCurrentFocus"] = b"  mCurrentFocus=Window{1 u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}\n"
+    with pytest.raises(RuntimeError, match="did not come to the front"):
+        phone.PhoneDevice("R58M12ABCDE").prepare()
+
+
+def test_refresh_starts_tiktok_again_if_it_is_no_longer_in_front(adb):
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    adb.calls.clear()
+    fronts = [b"  mCurrentFocus=Window{1 u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}\n"]
+    real = adb.__call__
+
+    def answer(command, capture_output=True, timeout=None):
+        if "mCurrentFocus" in " ".join(command):
+            adb.answers["grep mCurrentFocus"] = fronts.pop(0) if fronts else b"  mCurrentFocus=Window{2 u0 com.zhiliaoapp.musically/x}\n"
+        return real(command, capture_output, timeout)
+    phone.subprocess.run = answer
+    device.refresh()
+    commands = shell_commands(adb)
+    assert "monkey -p com.zhiliaoapp.musically -c android.intent.category.LAUNCHER 1" in commands
+    assert "input keyevent KEYCODE_BACK" not in commands
 
 
 def test_read_text_reports_the_full_screen_size_once_known(adb):
@@ -231,7 +320,7 @@ def test_adb_failure_raises_with_the_message(monkeypatch):
     failed = subprocess.CompletedProcess(["adb"], 1, stdout=b"", stderr=b"error: device offline")
     monkeypatch.setattr(phone.subprocess, "run", lambda *args, **kwargs: failed)
     with pytest.raises(RuntimeError, match="device offline"):
-        phone.PhoneDevice("R58M12ABCDE").refresh()
+        phone.PhoneDevice("R58M12ABCDE").shell("input keyevent KEYCODE_BACK")
 
 
 def test_missing_adb_gives_a_plain_message(monkeypatch):
@@ -352,3 +441,81 @@ def test_the_live_picture_comes_back_even_if_the_recording_fails(adb, tmp_path):
     with pytest.raises(RuntimeError):
         device.record_ad(str(tmp_path), 20)
     assert device.stream.events == ["start", "stop", "start"]
+
+
+# ----------------------------------- the phone's own network -----------------------------------
+
+def test_public_network_is_asked_from_the_phone(adb):
+    adb.answers["nc -w 8 ip-api.com 80"] = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+        b'{"status":"success","countryCode":"CA","regionName":"Alberta","city":"Calgary","org":"OXIO","as":"AS398721 OXIO","query":"203.0.113.9"}'
+    )
+    device = phone.PhoneDevice("R58M12ABCDE")
+    assert device.public_network() == {"ip": "203.0.113.9", "city": "Calgary", "region": "Alberta", "country": "CA", "org": "AS398721 OXIO"}
+    assert adb.calls[-1][:3] == ["-s", "R58M12ABCDE", "shell"]
+    assert "Host: ip-api.com" in adb.calls[-1][3]
+
+
+@pytest.mark.parametrize("answer", [b"", b"HTTP/1.1 200 OK\r\n\r\nnot json", b'HTTP/1.1 200 OK\r\n\r\n{"status":"fail","message":"reserved range"}'])
+def test_public_network_is_none_when_the_lookup_gives_nothing_useful(adb, answer):
+    adb.answers["nc -w 8 ip-api.com 80"] = answer
+    assert phone.PhoneDevice("R58M12ABCDE").public_network() is None
+
+
+def test_public_network_is_none_when_the_phone_cannot_be_asked(adb):
+    adb.answers["nc -w 8 ip-api.com 80"] = RuntimeError("device offline")
+    assert phone.PhoneDevice("R58M12ABCDE").public_network() is None
+
+
+# ----------------------------------- pop-ups -----------------------------------
+
+def dump_with(*buttons):
+    nodes = b"".join(
+        b"<node text=\"" + text.encode() + b"\" class=\"android.widget.Button\" bounds=\"" + bounds.encode() + b"\" />"
+        for text, bounds in buttons
+    )
+    return (b"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">"
+            b"<node text=\"\" class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2280]\">" + nodes + b"</node></hierarchy>")
+
+
+def test_dismiss_popup_taps_the_refusing_button(adb, capsys):
+    adb.answers["uiautomator dump /dev/tty"] = dump_with(("Don\u2019t allow", "[86,1272][538,1432]"), ("Open settings", "[540,1272][994,1432]"))
+    device = phone.PhoneDevice("R58M12ABCDE")
+    assert device.dismiss_popup() == "Don\u2019t allow"
+    assert adb.calls[-1][-1] == "input tap 312 1352"
+    assert "Dismissed a pop-up" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("buttons", [
+    [("Open settings", "[540,1272][994,1432]"), ("Allow", "[86,1272][538,1432]")],
+    [("OK", "[86,1272][538,1432]"), ("Accept all", "[540,1272][994,1432]")],
+    [("Closely watched trains", "[41,1710][536,1778]")],
+])
+def test_dismiss_popup_never_taps_a_button_that_agrees(adb, buttons):
+    adb.answers["uiautomator dump /dev/tty"] = dump_with(*buttons)
+    device = phone.PhoneDevice("R58M12ABCDE")
+    assert device.dismiss_popup() is None
+    assert not any("input tap" in call[-1] for call in adb.calls)
+
+
+def test_dismiss_popup_is_none_when_the_phone_gives_no_text(adb):
+    assert phone.PhoneDevice("R58M12ABCDE").dismiss_popup() is None
+
+
+def test_starting_tiktok_turns_away_its_opening_popup(adb):
+    adb.answers["uiautomator dump /dev/tty"] = dump_with(("Not now", "[86,1272][538,1432]"))
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    taps = [command for command in shell_commands(adb) if command.startswith("input tap")]
+    assert taps == ["input tap 312 1352"] * 3
+
+
+def test_refresh_turns_a_popup_away_instead_of_pressing_back(adb):
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    adb.calls.clear()
+    # By now the phone has shown it does not print its text directly, so it is read from the file
+    adb.answers["cat /sdcard/tiktok_scraper_ui.xml"] = dump_with(("Skip", "[86,1272][538,1432]"))
+    device.refresh()
+    commands = shell_commands(adb)
+    assert "input tap 312 1352" in commands and "input keyevent KEYCODE_BACK" not in commands
