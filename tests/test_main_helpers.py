@@ -64,3 +64,107 @@ def test_unattended_run_ends_at_once_when_a_setting_is_missing(main, capsys, mon
         main.scrape_tiktok(unattended=True, **settings)
     assert stopped.value.code == main.BAD_SETTINGS
     assert message in capsys.readouterr().out
+
+
+# ------------------------------ starting a session ------------------------------
+
+class StartingDevice:
+    # A phone for start-up tests: remembers what was asked of it
+
+    def __init__(self, prepare_error=None):
+        self.prepare_error = prepare_error
+        self.asked = []
+
+    def public_network(self):
+        return None
+
+    def prepare(self):
+        self.asked.append("prepare")
+        if self.prepare_error:
+            raise self.prepare_error
+
+    def close(self):
+        self.asked.append("close")
+
+
+@pytest.fixture
+def starting(main, monkeypatch):
+    # scrape_tiktok up to the point where a session would begin, with the outside world stood in for
+    recorded = []
+    monkeypatch.setattr(main, "load_dotenv", lambda: None)
+    monkeypatch.setattr(main, "public_network", lambda: None)
+    monkeypatch.setattr(main.runlog, "record", lambda folder, event, **fields: recorded.append((event, fields)))
+    monkeypatch.setattr(main.os, "makedirs", lambda path, exist_ok=False: None)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nobody should be asked"))
+    for name in ("DWELL_SECONDS", "READS_PER_VIDEO", "SCREEN_READER"):
+        monkeypatch.delenv(name, raising=False)
+    return main, recorded
+
+
+def unattended(main, **changes):
+    settings = dict(interface="phone", hours=1, city="Calgary", demographic="18m", unattended=True)
+    settings.update(changes)
+    return main.scrape_tiktok(**settings)
+
+
+def test_a_screen_reader_that_cannot_start_ends_the_run_before_the_phone_is_touched(starting, monkeypatch, capsys):
+    main, recorded = starting
+    device = StartingDevice()
+    monkeypatch.setattr(main, "choose_phone", lambda serial, ask=True: device)
+    monkeypatch.setattr(main.collector, "engine_name", mock.Mock(side_effect=RuntimeError("RapidOCR could not start")))
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main)
+    assert stopped.value.code == main.BAD_SETTINGS
+    assert device.asked == []
+    assert recorded[-1][0] == "session_not_started" and "RapidOCR could not start" in recorded[-1][1]["reason"]
+    # The demographic is stored in capitals however it was typed
+    assert "demographic: 18M" in capsys.readouterr().out
+
+
+def test_a_phone_that_cannot_be_made_ready_is_put_back_and_the_failure_recorded(starting, monkeypatch):
+    main, recorded = starting
+    device = StartingDevice(prepare_error=RuntimeError("The phone is locked and could not be opened."))
+    monkeypatch.setattr(main, "choose_phone", lambda serial, ask=True: device)
+    monkeypatch.setattr(main.collector, "engine_name", lambda: "rapidocr")
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main)
+    assert stopped.value.code == 1
+    assert device.asked == ["prepare", "close"]
+    assert recorded[-1][0] == "session_not_started" and "locked" in recorded[-1][1]["reason"]
+
+
+def test_missing_adb_is_a_wrong_setting_not_a_passing_fault(starting, monkeypatch):
+    main, recorded = starting
+    monkeypatch.setattr(main, "choose_phone", mock.Mock(side_effect=RuntimeError("adb was not found.")))
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main)
+    assert stopped.value.code == main.BAD_SETTINGS
+    assert recorded[-1][0] == "session_not_started"
+
+
+def test_an_end_time_that_has_passed_is_refused(starting):
+    import datetime
+    main, recorded = starting
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main, hours=None, end_time=datetime.datetime.now() - datetime.timedelta(minutes=5))
+    assert stopped.value.code == main.BAD_SETTINGS
+
+
+def test_an_end_time_with_a_time_zone_is_understood(starting, monkeypatch):
+    import datetime
+    main, recorded = starting
+    monkeypatch.setattr(main, "choose_phone", mock.Mock(side_effect=RuntimeError("stop here")))
+    in_an_hour = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+    # Reaching the phone step (which this test stops at) means the end time was accepted
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main, hours=None, end_time=in_an_hour)
+    assert main.choose_phone.called and stopped.value.code == main.BAD_SETTINGS
+
+
+def test_a_mistyped_number_in_the_settings_file_is_a_wrong_setting(starting, monkeypatch, capsys):
+    main, recorded = starting
+    monkeypatch.setenv("DWELL_SECONDS", "5s")
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main)
+    assert stopped.value.code == main.BAD_SETTINGS
+    assert "DWELL_SECONDS" in capsys.readouterr().out

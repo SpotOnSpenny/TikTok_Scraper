@@ -167,11 +167,12 @@ class PhoneDevice:
         # Wake the screen and keep it on while the phone is plugged in
         self.shell("input keyevent KEYCODE_WAKEUP")
         self.shell("svc power stayon true")
-        self.unlock()
-        # The full screen size, so positions mean the same whether they come from a screenshot or from the phone's text
+        # The full screen size, so positions mean the same whether they come from a screenshot or from the
+        # phone's text. Read before unlocking, which needs it to swipe a lock screen away.
         match = re.search(r"(\d+)x(\d+)", self.shell("wm size"))
         if match:
             self.size = (int(match.group(1)), int(match.group(2)))
+        self.unlock()
         self.open_app()
         # Start the live picture of the screen, which is much quicker to look at than a screenshot.
         # PHONE_STREAM=0 in src/.env switches it off; screenshots are also the fallback if it fails.
@@ -302,14 +303,22 @@ class PhoneDevice:
         try:
             found = None
             if self.dump_to_stdout is not False:
-                found = parse_ui_dump(self.adb("exec-out", "uiautomator", "dump", "/dev/tty", timeout=20))
+                raw = self.adb("exec-out", "uiautomator", "dump", "/dev/tty", timeout=20)
+                found = parse_ui_dump(raw)
                 if found is not None:
                     self.dump_to_stdout = True
+                elif b"ERROR" in raw:
+                    # The phone could not take a dump this time (the screen would not hold still)
+                    return None
                 elif self.dump_to_stdout is None:
                     # This phone does not print the dump directly; write it to a file and read that from now on
                     self.dump_to_stdout = False
             if self.dump_to_stdout is False:
-                self.shell(f"uiautomator dump {UI_DUMP_ON_PHONE}", timeout=20)
+                # The old file is removed first: a dump that fails writes nothing, and the file from an
+                # earlier screen must not be read as if it were this one
+                self.shell(f"rm -f {UI_DUMP_ON_PHONE}")
+                if "dumped to" not in self.shell(f"uiautomator dump {UI_DUMP_ON_PHONE}", timeout=20).lower():
+                    return None
                 found = parse_ui_dump(self.adb("exec-out", "cat", UI_DUMP_ON_PHONE, timeout=20))
         except RuntimeError:
             return None

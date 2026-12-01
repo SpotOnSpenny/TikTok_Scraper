@@ -116,3 +116,40 @@ def test_ctrl_c_ends_the_supervisor_and_is_logged(tmp_path):
     run, commands = collector_that(clock, [(10, "ctrl-c")])
     assert supervise.supervise([], 2, run=run, sleep=clock.sleep, now=clock.now, log_dir=str(tmp_path)) == "stopped by operator"
     assert runlog.read(str(tmp_path))[-1] == {**runlog.read(str(tmp_path))[-1], "event": "supervisor_end", "outcome": "stopped by operator"}
+
+
+class FakeProcess:
+    # A collector that takes one more wait to finish after Ctrl+C, or never finishes
+
+    def __init__(self, finishes=True):
+        self.finishes = finishes
+        self.waits = []
+        self.killed = False
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if len(self.waits) == 1:
+            raise KeyboardInterrupt
+        if not self.finishes:
+            raise supervise.subprocess.TimeoutExpired("collector", timeout)
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+
+def test_ctrl_c_waits_for_the_collector_to_shut_itself_down(monkeypatch):
+    process = FakeProcess()
+    monkeypatch.setattr(supervise.subprocess, "Popen", lambda command: process)
+    with pytest.raises(KeyboardInterrupt):
+        supervise.run_collector(["python", "-m", "collector"])
+    assert process.waits == [None, supervise.SHUTDOWN_SECONDS]
+    assert process.killed is False
+
+
+def test_a_collector_that_will_not_stop_after_ctrl_c_is_ended(monkeypatch):
+    process = FakeProcess(finishes=False)
+    monkeypatch.setattr(supervise.subprocess, "Popen", lambda command: process)
+    with pytest.raises(KeyboardInterrupt):
+        supervise.run_collector(["python", "-m", "collector"])
+    assert process.killed is True

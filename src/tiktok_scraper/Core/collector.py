@@ -78,10 +78,18 @@ def configure_from_environment():
     global DWELL_SECONDS, READS_PER_VIDEO, SCREEN_READER
     if (os.environ.get("SCREEN_READER") or "").strip().lower() in ["ocr", "ui"]:
         SCREEN_READER = os.environ["SCREEN_READER"].strip().lower()
+    # A value that is not a number is a mistake in src/.env. It is reported as one (ValueError with a
+    # plain message), so that whoever started the program can treat it as a wrong setting.
     if os.environ.get("DWELL_SECONDS"):
-        DWELL_SECONDS = float(os.environ["DWELL_SECONDS"])
+        try:
+            DWELL_SECONDS = float(os.environ["DWELL_SECONDS"])
+        except ValueError:
+            raise ValueError(f"DWELL_SECONDS in src/.env must be a number of seconds, not {os.environ['DWELL_SECONDS']!r}.")
     if os.environ.get("READS_PER_VIDEO"):
-        READS_PER_VIDEO = max(1, int(os.environ["READS_PER_VIDEO"]))
+        try:
+            READS_PER_VIDEO = max(1, int(os.environ["READS_PER_VIDEO"]))
+        except ValueError:
+            raise ValueError(f"READS_PER_VIDEO in src/.env must be a whole number, not {os.environ['READS_PER_VIDEO']!r}.")
 
 
 def load_engine():
@@ -363,6 +371,9 @@ def find_ad(device, impression_log, stop_at=None):
                 impression_log.mark_ad(flag, score, matched_text)
                 return True
             if impression_log.swipe_count() > 0:
+                if stop_at is not None and time.time() >= stop_at:
+                    # The time is up while the feed is not moving: stop here, not after it moves
+                    return False
                 if not looked_twice:
                     # The text has not changed since the swipe. Look once more before deciding it failed.
                     looked_twice = True
@@ -382,13 +393,14 @@ def find_ad(device, impression_log, stop_at=None):
             shown_at = impression_log.last_swipe_time() or read_started
             if impression_log.has_open():
                 impression_log.close("advanced")
-                monitoring_data["data_index"] += 1
             monitoring_data["videos_watched"] += 1
             frame_path = impression_log.next_frame_path()
             # A read that took its text from the phone has no screenshot yet; take the one stored frame now
             image = reading["image"] if reading["image"] is not None else normalise_frame(device.read_frame())
             cv2.imwrite(frame_path, image, [cv2.IMWRITE_JPEG_QUALITY, 80])
             impression_log.open(shown_at, text, flag, score, matched_text, reading["read_ms"], scoring_ms, frame_path, advance_confirmed=len(text["lines"]) > 0, first_read_at=read_started, text_source=reading["source"])
+            # The same number the impression log and the stored frame carry, so the files can be joined on it
+            monitoring_data["data_index"] = impression_log.index
             if flag is not None:
                 print("Ad found at index: " + str(monitoring_data["data_index"]))
                 return True
@@ -443,9 +455,10 @@ def uploads_enabled():
 
 # TODO we need to process this later for things like the Caption text and the length
 def process_ads(stop_event, error_event, keystroke_event, job_queue, output_dir):
-    while not error_event.is_set():
-        # When the session is over, finish the ads already recorded before stopping
-        if (stop_event.is_set() or keystroke_event.is_set()) and job_queue.empty():
+    while True:
+        # When the session is over, however it ended, finish the ads already recorded before stopping.
+        # (If this uploader is what failed, it has already left the loop below.)
+        if (stop_event.is_set() or keystroke_event.is_set() or error_event.is_set()) and job_queue.empty():
             break
         try:
             ad_info = job_queue.get(block=True, timeout=2)

@@ -96,7 +96,8 @@ def test_counts_videos_not_swipes(device, monkeypatch, tmp_path):
     collector.find_ad(device, log)
 
     assert collector.monitoring_data["videos_watched"] == 3
-    assert collector.monitoring_data["data_index"] == 2
+    # The running index is the impression's own number, the one its row and frame carry
+    assert collector.monitoring_data["data_index"] == 3 == log.current["index"]
     written = rows(log)
     assert [row["account"] for row in written] == ["gardenwithmia", "coachdan"]
     assert [row["swipe_attempts"] for row in written] == [2, 1]
@@ -123,7 +124,8 @@ def test_ad_is_not_captured_twice_when_the_swipe_after_it_fails(device, monkeypa
     assert job_queue.put.call_count == 1
     job = job_queue.put.call_args[0][0]
     assert job["video_path"].endswith("ad.mp4")
-    assert job["found_at_index"] == 0
+    # The ad was the first video: its row is index 1 and its frame 000001.jpg, and the job says the same
+    assert job["found_at_index"] == 1 == rows(log)[0]["index"]
     assert len(device.recordings) == 1
     assert device.recordings[0][1] == 20
     assert collector.monitoring_data["ads_found"] == 1
@@ -599,3 +601,43 @@ def test_find_ad_reports_an_ad_found_before_the_time_is_up(device, clock, monkey
     log = ImpressionLog(str(tmp_path), "session")
     play_timed(monkeypatch, clock, ["ad_sponsored"])
     assert collector.find_ad(device, log, stop_at=clock.now + 3600) is True
+
+
+def test_find_ad_stops_on_time_even_when_the_feed_is_stuck(device, clock, monkeypatch, tmp_path):
+    monkeypatch.setattr(collector, "READS_PER_VIDEO", 1)
+    log = ImpressionLog(str(tmp_path), "session")
+    # The same screen for ever: a pop-up, a frozen video or a lost connection
+    play_timed(monkeypatch, clock, ["ordinary_a"] * 500)
+    found = collector.find_ad(device, log, stop_at=clock.now + 60)
+
+    assert found is False
+    assert clock.now < 1000.0 + 60 + 15
+    assert collector.monitoring_data["videos_watched"] == 1
+
+
+def test_recorded_ads_are_still_handled_when_the_collection_loop_has_failed(monkeypatch, tmp_path):
+    import queue
+    import sys
+    import threading
+    monkeypatch.setenv("UPLOAD_ADS", "0")
+    monkeypatch.setitem(sys.modules, "boto3", mock.MagicMock())
+    ad_folder = tmp_path / "20261124at120000_0_18M_calgary"
+    ad_folder.mkdir()
+    (ad_folder / "ad.mp4").write_bytes(b"video")
+    (tmp_path / "Data Key.csv").write_text("Ad ID,Demographic,Location,FPS,Found At Index\n")
+    jobs = queue.Queue()
+    jobs.put({"folder_name": ad_folder.name, "found_at_time": "20261124at120000", "found_at_index": 3, "demographic": "18M", "location": "calgary", "video_path": str(ad_folder / "ad.mp4")})
+    # The phone dropped off USB: main has set the error event, with this ad still waiting
+    failed = threading.Event()
+    failed.set()
+    collector.process_ads(threading.Event(), failed, threading.Event(), jobs, str(tmp_path))
+
+    assert jobs.empty()
+    assert "20261124at120000_18M_calgary,18M,calgary" in (tmp_path / "Data Key.csv").read_text()
+
+
+@pytest.mark.parametrize("name, value", [("DWELL_SECONDS", "5s"), ("READS_PER_VIDEO", "two")])
+def test_a_setting_that_is_not_a_number_is_reported_plainly(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name + " in src/.env must be"):
+        collector.configure_from_environment()

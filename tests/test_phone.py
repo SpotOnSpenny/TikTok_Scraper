@@ -247,6 +247,25 @@ def test_a_lock_screen_without_a_passcode_is_cleared(adb):
     assert "wm dismiss-keyguard" in shell_commands(adb)
 
 
+def test_a_swipe_lock_is_swiped_away_when_dismissing_it_is_not_enough(adb):
+    # The screen size has to be known by the time the lock screen is dealt with
+    adb.answers["wm size"] = b"Physical size: 1080x2400\n"
+    real = adb.__call__
+
+    def answer(command, capture_output=True, timeout=None):
+        text = " ".join(command)
+        if "input swipe 540 1920 540 480 200" in text:
+            adb.answers["grep isKeyguardShowing"] = b"    isKeyguardShowing=false\n"
+        return real(command, capture_output, timeout)
+    adb.answers["grep isKeyguardShowing"] = b"    isKeyguardShowing=true\n"
+    phone.subprocess.run = answer
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    commands = shell_commands(adb)
+    assert "input swipe 540 1920 540 480 200" in commands
+    assert commands.index("wm size") < commands.index("wm dismiss-keyguard")
+
+
 def test_a_passcode_lock_stops_the_run_with_a_plain_message(adb):
     adb.answers["grep isKeyguardShowing"] = b"    isKeyguardShowing=true\n"
     device = phone.PhoneDevice("R58M12ABCDE")
@@ -364,18 +383,42 @@ def test_read_text_takes_the_dump_straight_from_adb(adb):
     assert adb.calls == [["-s", "R58M12ABCDE", "exec-out", "uiautomator", "dump", "/dev/tty"]]
 
 
+DUMPED = b"UI hierchary dumped to: /sdcard/tiktok_scraper_ui.xml\n"
+
+
 def test_read_text_switches_to_a_file_on_phones_that_do_not_print_the_dump(adb):
+    adb.answers["uiautomator dump /sdcard/tiktok_scraper_ui.xml"] = DUMPED
     adb.answers["cat /sdcard/tiktok_scraper_ui.xml"] = UI_DUMP
     device = phone.PhoneDevice("R58M12ABCDE")
     assert len(device.read_text()[0]) == 3
     assert len(device.read_text()[0]) == 3
     commands = [" ".join(call[2:]) for call in adb.calls]
-    # The direct way is tried once, then the file way is used from then on
-    assert commands == [
-        "exec-out uiautomator dump /dev/tty",
-        "shell uiautomator dump /sdcard/tiktok_scraper_ui.xml", "exec-out cat /sdcard/tiktok_scraper_ui.xml",
-        "shell uiautomator dump /sdcard/tiktok_scraper_ui.xml", "exec-out cat /sdcard/tiktok_scraper_ui.xml",
-    ]
+    # The direct way is tried once, then the file way is used from then on, clearing the old file each time
+    file_way = ["shell rm -f /sdcard/tiktok_scraper_ui.xml", "shell uiautomator dump /sdcard/tiktok_scraper_ui.xml", "exec-out cat /sdcard/tiktok_scraper_ui.xml"]
+    assert commands == ["exec-out uiautomator dump /dev/tty"] + file_way + file_way
+
+
+def test_a_failed_dump_never_hands_back_an_earlier_screen(adb):
+    adb.answers["uiautomator dump /sdcard/tiktok_scraper_ui.xml"] = DUMPED
+    adb.answers["cat /sdcard/tiktok_scraper_ui.xml"] = UI_DUMP
+    device = phone.PhoneDevice("R58M12ABCDE")
+    assert device.read_text() is not None
+    # The next dump fails. The file from the first one is still what "cat" would return in this stand-in,
+    # as it would be on a phone if it were not removed; the reader must not use it.
+    adb.answers["uiautomator dump /sdcard/tiktok_scraper_ui.xml"] = b"ERROR: could not get idle state.\n"
+    adb.calls.clear()
+    assert device.read_text() is None
+    assert not any("cat" in call for call in adb.calls)
+
+
+def test_one_failed_dump_does_not_change_how_the_phone_is_read(adb):
+    adb.answers["uiautomator dump /dev/tty"] = b"ERROR: could not get idle state.\n"
+    device = phone.PhoneDevice("R58M12ABCDE")
+    assert device.read_text() is None
+    assert device.dump_to_stdout is None
+    adb.answers["uiautomator dump /dev/tty"] = UI_DUMP
+    assert device.read_text() is not None
+    assert device.dump_to_stdout is True
 
 
 def test_read_text_is_none_when_the_phone_cannot_dump(adb):
@@ -515,6 +558,7 @@ def test_refresh_turns_a_popup_away_instead_of_pressing_back(adb):
     device.prepare()
     adb.calls.clear()
     # By now the phone has shown it does not print its text directly, so it is read from the file
+    adb.answers["uiautomator dump /sdcard/tiktok_scraper_ui.xml"] = DUMPED
     adb.answers["cat /sdcard/tiktok_scraper_ui.xml"] = dump_with(("Skip", "[86,1272][538,1432]"))
     device.refresh()
     commands = shell_commands(adb)

@@ -33,11 +33,29 @@ RESTARTS_PER_HOUR = 6
 LEAST_SECONDS_WORTH_STARTING = 60
 
 
+# After Ctrl+C the collector is given this long to finish its log, its uploads and the phone's shutdown
+SHUTDOWN_SECONDS = 120
+
+
+def run_collector(command):
+    # Runs the collector and returns its exit code. On Ctrl+C the collector gets the same interrupt and
+    # shuts itself down; this waits for it to finish instead of cutting it off, then passes the interrupt on.
+    process = subprocess.Popen(command)
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        try:
+            process.wait(timeout=SHUTDOWN_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        raise
+
+
 def output_dir():
     return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Output")
 
 
-def supervise(settings, hours, run=subprocess.call, sleep=time.sleep, now=datetime.datetime.now, log_dir=None):
+def supervise(settings, hours, run=run_collector, sleep=time.sleep, now=datetime.datetime.now, log_dir=None):
     # settings is the collector's command-line settings, for example ["--interface", "phone", "--city", "calgary"].
     # Returns "completed", "gave up: ..." or "stopped by operator".
     log_dir = log_dir or output_dir()

@@ -85,7 +85,11 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
 
     # Load the environment variables
     load_dotenv()
-    collector.configure_from_environment()
+    try:
+        collector.configure_from_environment()
+    except ValueError as e:
+        print(e)
+        quit(BAD_SETTINGS)
 
     # Check for output dirs and create them if non_existent
     src_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -109,6 +113,12 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
 
     # Initialize the scraper with user input
     if end_time is not None:
+        if end_time.tzinfo is not None:
+            # An end time given with a time zone is turned into this computer's local time
+            end_time = end_time.astimezone().replace(tzinfo=None)
+        if end_time <= datetime.datetime.now():
+            print("The end time has already passed.")
+            quit(BAD_SETTINGS)
         input_time = round((end_time - datetime.datetime.now()).total_seconds() / 3600, 3)
     elif hours is not None:
         if hours <= 0:
@@ -170,7 +180,13 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
     elif interface == "phone":
         # Look for the phone straight away. Unattended, it is either there or the program ends, to be
         # started again later; with someone at the keyboard, they are asked to get it ready.
-        device = choose_phone(serial, ask=not unattended)
+        try:
+            device = choose_phone(serial, ask=not unattended)
+        except RuntimeError as e:
+            # adb itself is missing or broken, which starting again will not mend
+            print(e)
+            runlog.record(output_dir, "session_not_started", reason=f"{type(e).__name__}: {e}", interface=interface, serial=serial)
+            quit(BAD_SETTINGS)
         if device is None and unattended:
             runlog.record(output_dir, "session_not_started", reason="no phone ready", interface=interface, serial=serial)
             quit(1)
@@ -192,15 +208,15 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
         print(f"The demographic must be one of {', '.join(DEMOGRAPHICS)}.")
         quit(BAD_SETTINGS)
     demographic_logged_in = demographic is not None
-    if demographic_logged_in:
-        print("Scraping TikTok under the demographic: " + demographic)
     while demographic_logged_in is False:
         demographic = input("Please log in with a TikTok account, enter the demographic of the account, and hit enter to continue.")
         if demographic.upper() in DEMOGRAPHICS:
-            print("Scraping TikTok under the demographic: " + demographic)
             demographic_logged_in = True
         else:
             print("Invalid demographic entered, please enter a relevant demographic.")
+    # Stored in one spelling however it was typed, since it goes into folder names and upload names
+    demographic = demographic.upper()
+    print("Scraping TikTok under the demographic: " + demographic)
     
     # Update the global variables with the demographic and location
     monitoring_data["demographic"] = demographic
@@ -214,47 +230,62 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
     impression_log = None
     if app_interface:
         try:
-            # Wakes the phone, clears its lock screen and starts TikTok afresh
-            device.prepare()
+            # The screen reader is loaded before the phone is touched: if it cannot start, there is no
+            # point waking the phone, and starting again would not help
+            collector.engine_name()
         except Exception as e:
             print(e)
-            print("The device could not be made ready. Exiting...")
+            print("The screen reader could not be started. Exiting...")
             runlog.record(output_dir, "session_not_started", reason=f"{type(e).__name__}: {e}", interface=interface, serial=serial)
+            quit(BAD_SETTINGS)
+        try:
+            # Wakes the phone, clears its lock screen and starts TikTok afresh
+            device.prepare()
+            device_details = device.describe()
+            session_id = f"{datetime.datetime.now():%Y%m%dat%H%M%S}_{demographic}_{vpn}"
+            if device_details.get("serial"):
+                session_id += "_" + device_details["serial"][-4:]
+            session_dir = os.path.join(output_dir, session_id)
+            os.mkdir(session_dir)
+            pandas.DataFrame(columns=["Ad ID", "Demographic", "Location", "FPS", "Found At Index"]).to_csv(os.path.join(session_dir, "Data Key.csv"), index=False)
+            session_record = {
+                "session_id": session_id,
+                "started_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "planned_hours": input_time,
+                "planned_end": end_time.astimezone().isoformat(timespec="seconds"),
+                "interface": interface,
+                "demographic": demographic,
+                "location": vpn,
+                "network": network,
+                "computer_network": computer_network,
+                "collector_commit": current_commit(src_dir),
+                "screen_reader": collector.SCREEN_READER,
+                "ocr_engine": collector.engine_name(),
+                "reads_per_video": collector.READS_PER_VIDEO,
+                "uploads": collector.uploads_enabled(),
+                "dwell_seconds": collector.DWELL_SECONDS,
+                "unattended": unattended,
+                "device": device_details
+            }
+            with open(os.path.join(session_dir, "session.json"), "w", encoding="utf-8") as file:
+                json.dump(session_record, file, indent=1)
+            impression_log = ImpressionLog(session_dir, session_id, {"demographic": demographic, "location": vpn})
+        except Exception as e:
+            # Anything that goes wrong before the session has begun is written down, and the phone is
+            # put back as it was found, so a failed start does not leave it awake with TikTok open
+            print(e)
+            print("The session could not be started. Exiting...")
+            runlog.record(output_dir, "session_not_started", reason=f"{type(e).__name__}: {e}", interface=interface, serial=serial)
+            try:
+                device.close()
+            except Exception as closing_error:
+                print(closing_error)
             quit(1)
-        device_details = device.describe()
-        session_id = f"{datetime.datetime.now():%Y%m%dat%H%M%S}_{demographic}_{vpn}"
-        if device_details.get("serial"):
-            session_id += "_" + device_details["serial"][-4:]
-        session_dir = os.path.join(output_dir, session_id)
-        os.mkdir(session_dir)
-        pandas.DataFrame(columns=["Ad ID", "Demographic", "Location", "FPS", "Found At Index"]).to_csv(os.path.join(session_dir, "Data Key.csv"), index=False)
-        session_record = {
-            "session_id": session_id,
-            "started_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-            "planned_hours": input_time,
-            "planned_end": end_time.astimezone().isoformat(timespec="seconds"),
-            "interface": interface,
-            "demographic": demographic,
-            "location": vpn,
-            "network": network,
-            "computer_network": computer_network,
-            "collector_commit": current_commit(src_dir),
-            "screen_reader": collector.SCREEN_READER,
-            "ocr_engine": collector.engine_name(),
-            "reads_per_video": collector.READS_PER_VIDEO,
-            "uploads": collector.uploads_enabled(),
-            "dwell_seconds": collector.DWELL_SECONDS,
-            "unattended": unattended,
-            "device": device_details
-        }
-        with open(os.path.join(session_dir, "session.json"), "w", encoding="utf-8") as file:
-            json.dump(session_record, file, indent=1)
         # One line in the run log for the start; the matching line for the end is written however it ends
         runlog.record(output_dir, "session_start", session_id=session_id, interface=interface, demographic=demographic, location=vpn,
                       device=device_details.get("serial") or device_details.get("window_title"), model=device_details.get("model"),
                       tiktok_version=device_details.get("tiktok_version"), collector_commit=session_record["collector_commit"],
                       planned_end=session_record["planned_end"], unattended=unattended)
-        impression_log = ImpressionLog(session_dir, session_id, {"demographic": demographic, "location": vpn})
         print("Session folder: " + session_dir)
         if not collector.uploads_enabled():
             print("Test mode: recorded ads are kept in the session folder and NOT uploaded to S3 (UPLOAD_ADS is off).")
@@ -371,6 +402,8 @@ if __name__ == '__main__':
     if args.until:
         try:
             until = datetime.datetime.fromisoformat(args.until)
+            if until.tzinfo is not None:
+                until = until.astimezone().replace(tzinfo=None)
         except ValueError:
             print("--until must be a date and time such as 2026-12-01T15:30:00.")
             quit(BAD_SETTINGS)
