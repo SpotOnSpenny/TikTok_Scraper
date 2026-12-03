@@ -42,7 +42,7 @@ def summarise(session_dir):
             rows = [json.loads(line) for line in file]
     device = session.get("device", {})
     print("\n" + "=" * 78)
-    print(f"Session {session['session_id']}")
+    print(f"Session {session['session_id']}" + (f" (account {session['account_label']})" if session.get("account_label") else ""))
     print(f"  {device.get('model')} (Android {device.get('android_version')}), TikTok {device.get('tiktok_version')}")
     print(f"  reader {session.get('screen_reader')} / {session.get('ocr_engine')}, {session.get('reads_per_video')} reads, {session.get('dwell_seconds')} s dwell, uploads {'on' if session.get('uploads', True) else 'off'}")
     if not rows:
@@ -63,6 +63,8 @@ def summarise(session_dir):
         print(f"    #{row['index']:<4} {row['matched_label']:<15} {(row['account'] or '')[:28]:<28} {(row['caption'] or '')[:50]}")
     recordings = glob.glob(os.path.join(session_dir, "*", "ad.mp4"))
     print(f"  recordings kept in the session folder: {len(recordings)}")
+    for part in (session.get("recording") or {}).get("parts", []):
+        print(f"  whole-session recording {part['file']}: {part['started_at']} to {part['ended_at']} ({part['end']}){'; ' + ' | '.join(part['warnings']) if part['warnings'] else ''}")
     print(f"  folder: {session_dir}")
 
 
@@ -77,6 +79,8 @@ if __name__ == '__main__':
     parser.add_argument("--reader", choices=["ocr", "ui"], default=None)
     parser.add_argument("--serial", default=None, help="which phone, when several are plugged in")
     parser.add_argument("--upload", action="store_true", help="upload recorded ads to S3 (off by default for tests)")
+    parser.add_argument("--account", default=None, help="a label for the logged-in TikTok account, such as a01")
+    parser.add_argument("--record", action="store_true", help="also record everything the phone shows (needs scrcpy)")
     parser.add_argument("--summary-only", action="store_true", help="only summarise the latest session")
     args = parser.parse_args()
 
@@ -107,7 +111,7 @@ if __name__ == '__main__':
         try:
             scrape_tiktok(
                 "phone", city=args.city, demographic=args.demographic, serial=args.serial,
-                end_time=datetime.datetime.now() + datetime.timedelta(minutes=args.minutes)
+                end_time=datetime.datetime.now() + datetime.timedelta(minutes=args.minutes), record=args.record, account=args.account
             )
         except SystemExit:
             pass

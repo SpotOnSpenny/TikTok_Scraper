@@ -1,0 +1,896 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ad rater</title>
+<style>
+  /* Layout: a slim header with the two places to go (Recordings, Statistics), then one working surface per view
+     under a title that says where you are. Few boxes: structure comes from hairlines and from space.
+     Colour is kept for one meaning: amber is an ad, on the timeline, on the button that marks one, and in the list.
+     Spacing comes from one scale (--s1 to --s7, steps of 4px) and type from five sizes (--t-xs to --t-xl). */
+  :root {
+    color-scheme: light;
+    --bg: #f3f4f6; --surface: #fcfcfd; --sunk: #e7e9ee; --ink: #15181d; --soft: #565e6a;
+    --line: #dcdfe5; --control: #858c97;
+    --mark: #f5b800; --mark-edge: #8f6a00; --mark-ink: #231a00; --mark-soft: #fff4cc;
+    --good: #17754a; --bad: #b3261e; --bad-soft: #fdeceb; --watched: #b4bac4; --focus: #2457d6; --screen: #0b0c0e;
+    --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px;
+    --t-xs: 12px; --t-sm: 14px; --t-md: 16px; --t-lg: 24px; --t-xl: 36px;
+    --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+    --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+    --font-mono: "Cascadia Mono", "Cascadia Code", ui-monospace, "SF Mono", Consolas, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #121418; --surface: #1a1d23; --sunk: #0c0e11; --ink: #e8eaee; --soft: #a3abb7;
+      --line: #2a2e36; --control: #6f7784;
+      --mark: #f7c531; --mark-edge: #f7c531; --mark-ink: #1f1700; --mark-soft: #382d07;
+      --good: #5fd08a; --bad: #ff8a80; --bad-soft: #3a1a17; --watched: #3d4450; --focus: #8fb4ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: var(--t-sm)/1.5 var(--font-ui); }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  a { color: inherit; text-decoration-color: var(--control); text-underline-offset: 3px; }
+  a:hover { text-decoration-color: currentColor; }
+  .soft { color: var(--soft); }
+  .hide { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .clock { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .id { font-family: var(--font-mono); font-size: var(--t-xs); color: var(--soft); overflow-wrap: anywhere; }
+  .row { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+  .scroll { overflow-x: auto; }
+
+  .skip { position: absolute; left: var(--s4); top: -100px; padding: var(--s2) var(--s3); background: var(--ink); color: var(--bg); border-radius: 4px; }
+  .skip:focus { top: var(--s2); }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s6); padding: var(--s3) var(--s5); border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: var(--s2); font: 650 var(--t-md)/1 var(--font-display); letter-spacing: -.01em; text-decoration: none; }
+  .brand::before { content: ""; width: 8px; height: 16px; border-radius: 2px; background: var(--mark); border: 1px solid var(--mark-edge); }
+  header h1 { margin: 0; font: inherit; }
+  header nav { display: flex; gap: var(--s5); }
+  header nav a { padding: var(--s1) 0; color: var(--soft); text-decoration: none; border-bottom: 2px solid transparent; transition: color 120ms ease-out, border-color 120ms ease-out; }
+  header nav a:hover { color: var(--ink); }
+  header nav a[aria-current] { color: var(--ink); font-weight: 600; border-bottom-color: var(--ink); }
+  header .spacer { flex: 1; }
+  header label { color: var(--soft); }
+
+  input[type=text], select { font: inherit; min-height: 32px; color: var(--ink); background: var(--surface); border: 1px solid var(--control); border-radius: 4px; padding: var(--s1) var(--s2); }
+  input[type=checkbox] { accent-color: var(--ink); width: 16px; height: 16px; vertical-align: -3px; }
+  button { font: 500 var(--t-sm)/1.3 var(--font-ui); min-height: 32px; color: var(--ink); background: var(--surface); border: 1px solid var(--control); border-radius: 4px; padding: var(--s1) var(--s3); cursor: pointer;
+           transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out; }
+  button:hover:not(:disabled) { border-color: var(--ink); background: var(--sunk); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  button.primary:hover:not(:disabled) { background: var(--soft); border-color: var(--soft); }
+  button.small { min-height: 28px; padding: 0 var(--s2); }
+  button.ghost { background: none; border-color: transparent; color: var(--soft); padding: 0 var(--s2); }
+  button.ghost:hover:not(:disabled) { background: var(--sunk); border-color: transparent; color: var(--ink); }
+  kbd { font: var(--t-xs)/1.5 var(--font-mono); border: 1px solid var(--control); border-radius: 4px; padding: 0 var(--s1); background: var(--surface); color: var(--ink); }
+
+  main { padding: var(--s5) var(--s5) var(--s7); max-width: 1320px; margin: 0 auto; }
+  main:focus { outline: none; }
+  .pagehead { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s4); margin-bottom: var(--s5); }
+  h2.title { font: 650 var(--t-lg)/1.2 var(--font-display); letter-spacing: -.015em; margin: 0; text-wrap: balance; }
+  .pagehead .sub { margin: 0; color: var(--soft); }
+  h2.section { font: 650 var(--t-md)/1.3 var(--font-display); margin: 0 0 var(--s3); }
+  h2.section .count { margin-left: var(--s2); font: 500 var(--t-sm) var(--font-mono); color: var(--soft); }
+  h3.sub { font: 600 var(--t-sm)/1.4 var(--font-ui); margin: var(--s5) 0 var(--s2); }
+  .lede { max-width: 70ch; margin: 0 0 var(--s5); color: var(--soft); }
+  .note { max-width: 75ch; margin: var(--s3) 0 0; }
+  .message { margin: 0 0 var(--s4); padding: var(--s3) var(--s4); border-radius: 4px; border: 1px solid var(--line); background: var(--surface); max-width: 90ch; }
+  .message.warn { border-color: var(--bad); background: var(--bad-soft); }
+
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: var(--s3); border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { padding-top: 0; padding-bottom: var(--s2); border-bottom-color: var(--control); color: var(--soft); font-weight: 600; font-size: var(--t-xs); letter-spacing: .04em; text-transform: uppercase; vertical-align: bottom; }
+  th:first-child, td:first-child { padding-left: 0; }
+  th:last-child, td:last-child { padding-right: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.actions .row { justify-content: flex-end; flex-wrap: nowrap; }
+  td .line + .line { margin-top: var(--s1); }
+  td button.quiet { margin-left: calc(-1 * var(--s2)); text-decoration: underline; text-decoration-color: var(--control); text-underline-offset: 3px; }
+  td .range { font-size: var(--t-xs); color: var(--soft); }
+  tr.total td { font-weight: 600; border-top: 1px solid var(--control); }
+
+  /* A state, as a dot and a few words: hollow is not done, green is done, amber is going on now */
+  .tag { display: inline-flex; align-items: center; gap: var(--s2); color: var(--soft); white-space: nowrap; margin-right: var(--s3); }
+  .tag::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--control); flex: none; }
+  .tag.done, .tag.busy { color: var(--ink); }
+  .tag.done::before { background: var(--good); border-color: var(--good); }
+  .tag.busy::before { background: var(--mark); border-color: var(--mark-edge); }
+  .meter { height: 4px; border-radius: 2px; background: var(--sunk); overflow: hidden; }
+  .meter > div { height: 100%; background: var(--ink); border-radius: 2px; }
+  .meter.none { visibility: hidden; }
+  td .meter { width: 120px; margin: var(--s2) 0 var(--s1); }
+
+  /* ---- rating ---- */
+  .rate { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s6); align-items: start; }
+  .stage { position: sticky; top: var(--s4); }
+  video { display: block; height: calc(100vh - 176px); min-height: 360px; max-width: 100%; background: var(--screen); border-radius: 12px; }
+  @media (max-width: 860px) {
+    .rate { grid-template-columns: 1fr; gap: var(--s5); }
+    .stage { position: static; }
+    video { height: auto; max-height: 70vh; min-height: 0; margin: 0 auto; }
+  }
+  .desk { display: flex; flex-direction: column; gap: var(--s6); min-width: 0; }
+  .readout { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s1) var(--s4); margin-bottom: var(--s2); }
+  .timecode { font: 600 var(--t-xl)/1 var(--font-mono); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .timecode .of { font-size: var(--t-md); font-weight: 400; letter-spacing: 0; color: var(--soft); }
+  .strip { position: relative; isolation: isolate; height: 44px; background: var(--sunk); border: 1px solid var(--control); border-radius: 4px; cursor: pointer; overflow: hidden; }
+  .strip .watched { position: absolute; top: 0; bottom: 0; left: 0; background: var(--watched); }
+  .strip .span { position: absolute; z-index: 1; top: 8px; bottom: 8px; background: var(--mark); border: 1px solid var(--mark-edge); border-radius: 2px; min-width: 4px; }
+  .strip .span.open { background: var(--mark-soft); border: 2px dashed var(--mark-edge); }
+  .strip .head { position: absolute; z-index: 2; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--ink); }
+  .strip .head::before { content: ""; position: absolute; top: 0; left: -4px; border: 5px solid transparent; border-top-color: var(--ink); }
+  .ruler { position: relative; height: 20px; margin-top: var(--s2); font: var(--t-xs)/1 var(--font-mono); color: var(--soft); }
+  .ruler .tick { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+  .ruler .tick::before { content: ""; position: absolute; left: 50%; top: -8px; width: 1px; height: 4px; background: var(--control); }
+  .ruler .tick:first-child { transform: none; }
+  .ruler .tick:first-child::before { left: 0; }
+  .ruler .tick.end { right: 0; transform: none; }
+  .ruler .tick.end::before { left: auto; right: 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); margin-top: var(--s1); font-size: var(--t-xs); color: var(--soft); }
+  .legend span { display: inline-flex; align-items: center; gap: var(--s2); }
+  .legend i { width: 12px; height: 8px; border-radius: 2px; background: var(--watched); }
+  .legend i.ad { background: var(--mark); border: 1px solid var(--mark-edge); }
+
+  .controls { display: flex; flex-wrap: wrap; gap: var(--s4) var(--s5); align-items: center; }
+  button.ad { display: inline-flex; align-items: center; justify-content: center; gap: var(--s3); min-width: 248px; min-height: 48px; padding: 0 var(--s5); background: var(--mark); color: var(--mark-ink); border-color: var(--mark-edge); border-radius: 6px; font: 650 var(--t-md)/1 var(--font-display); }
+  button.ad:hover:not(:disabled) { background: var(--mark); border-color: var(--mark-ink); }
+  button.ad.open { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  button.ad.open:hover:not(:disabled) { background: var(--ink); }
+  button.ad.open::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--mark); }
+  button.ad kbd { pointer-events: none; background: transparent; color: inherit; border-color: currentColor; opacity: .7; }
+  .group { display: flex; align-items: center; gap: var(--s2); }
+  .group .label { font-size: var(--t-xs); letter-spacing: .04em; text-transform: uppercase; font-weight: 600; color: var(--soft); }
+  .seg { display: inline-flex; isolation: isolate; }
+  .seg button { border-radius: 0; margin-left: -1px; font-variant-numeric: tabular-nums; }
+  .seg button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
+  .seg button:last-child { border-radius: 0 4px 4px 0; }
+  .seg button:hover:not(:disabled), .seg button:focus-visible, .seg button.on { position: relative; z-index: 1; }
+  .seg button.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .marking { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-top: var(--s3); padding: var(--s2) var(--s3); border-radius: 4px; background: var(--mark-soft); }
+
+  .ads th, .ads td { padding: var(--s2); vertical-align: middle; }
+  .ads tr.current td { background: var(--mark-soft); }
+  .ads tr.current td:first-child { padding-left: var(--s2); }
+  .ads select { max-width: 168px; }
+  .ads input[type=text] { width: 100%; min-width: 112px; }
+  .ads label { white-space: nowrap; }
+  .ads td.empty { padding: var(--s4) 0 0; color: var(--soft); border-bottom: 0; }
+  .finish { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3) var(--s5); padding-top: var(--s4); border-top: 1px solid var(--line); }
+  .finish .tag { margin-right: var(--s1); }
+  .keys { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s5); font-size: var(--t-xs); color: var(--soft); }
+  .keys span { display: inline-flex; align-items: center; gap: var(--s1); }
+
+  /* ---- figures, on the comparison and on the statistics ---- */
+  .figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin: 0 0 var(--s5); background: var(--line); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  @media (max-width: 900px) { .figures { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 480px) { .figures { grid-template-columns: 1fr; } }
+  .figure { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4) var(--s5) var(--s5); background: var(--surface); }
+  .figure .label { font-size: var(--t-xs); letter-spacing: .04em; text-transform: uppercase; font-weight: 600; color: var(--soft); }
+  .figure .big { font: 650 var(--t-xl)/1.1 var(--font-display); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .figure .soft { font-size: var(--t-xs); line-height: 1.5; }
+  .compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 300px); gap: var(--s6); align-items: start; margin-top: var(--s6); }
+  @media (max-width: 900px) { .compare { grid-template-columns: 1fr; } }
+  .compare section { margin-bottom: var(--s6); }
+  .compare video { height: auto; max-height: 76vh; min-height: 0; width: 100%; aspect-ratio: auto 9 / 19; position: sticky; top: var(--s4); }
+  img.frame { width: 72px; border-radius: 4px; display: block; }
+
+  /* ---- statistics ---- */
+  .block { margin-top: var(--s7); }
+  .block > .lede { margin-bottom: var(--s4); }
+  .data td, .data th { padding: var(--s2) var(--s3); }
+  .data td:first-child, .data th:first-child { padding-left: 0; }
+  .data td:last-child, .data th:last-child { padding-right: 0; }
+  .data td:first-child { white-space: nowrap; }
+  .data.narrow { width: auto; min-width: min(100%, 560px); }
+  .data.narrow td .meter { margin-top: var(--s2); }
+  details { margin-top: var(--s7); max-width: 80ch; color: var(--soft); }
+  details summary { cursor: pointer; color: var(--ink); font-weight: 600; padding: var(--s1) 0; }
+  details li { margin-top: var(--s2); }
+  @media (prefers-reduced-motion: reduce) { button, header nav a { transition: none; } button:active:not(:disabled) { transform: none; } }
+</style>
+</head>
+<body>
+<a class="skip" href="#/" id="skip">Skip to the content</a>
+<header>
+  <a href="#/" class="brand"><h1>Ad rater</h1></a>
+  <nav aria-label="Pages"><a href="#/" id="nav-recordings">Recordings</a><a href="#/statistics" id="nav-statistics">Statistics</a></nav>
+  <span class="spacer"></span>
+  <label for="rater">Rating as</label>
+  <input type="text" id="rater" placeholder="your initials" size="10" autocomplete="off">
+</header>
+<main id="main" tabindex="-1"><p class="soft">Loading…</p></main>
+
+<script>
+"use strict";
+// One page, four views: the list of recordings, the rating view, the comparison for one recording, and the
+// statistics over all of them. Nothing is loaded from the internet. The detector's answers are only asked for
+// in the comparison and the statistics, and the server only gives them for recordings this rater has finished.
+
+const LABELS = ["", "Ad badge", "Sponsored", "Paid promotion", "Promoted music", "Paid partnership", "No label", "Other"];
+const SPEEDS = [0.5, 1, 1.5, 2, 3];
+const FRAME = 1 / 30;
+const main = document.getElementById("main");
+const raterBox = document.getElementById("rater");
+document.getElementById("skip").addEventListener("click", (event) => { event.preventDefault(); main.focus(); });
+let leaveView = null;   // what the current view needs done before another replaces it
+
+function el(tag, attrs, ...children) {
+  // Builds an element. Text is always set as text, never as HTML.
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (value === true) node.setAttribute(key, "");
+    else if (value !== false && value !== null && value !== undefined) node.setAttribute(key, value);
+  }
+  fill(node, children);
+  return node;
+}
+
+function fill(node, ...children) {
+  // Replaces what is inside an element. Lists of children may be nested; empty values are left out.
+  node.replaceChildren(...children.flat(Infinity)
+    .filter((child) => child !== null && child !== undefined && child !== false && child !== "")
+    .map((child) => (child.nodeType ? child : document.createTextNode(String(child)))));
+}
+
+function clock(seconds) {
+  seconds = Math.max(0, seconds || 0);
+  const whole = Math.floor(seconds);
+  const minutes = Math.floor(whole / 60);
+  return (minutes >= 60 ? Math.floor(minutes / 60) + ":" + String(minutes % 60).padStart(2, "0") : String(minutes)) + ":" + String(whole % 60).padStart(2, "0");
+}
+function clockTenths(seconds) { return clock(seconds) + "." + Math.floor(((seconds || 0) % 1) * 10); }
+function percent(value) { return value === null || value === undefined ? "n/a" : (100 * value).toFixed(1) + "%"; }
+function range(pair) { return pair ? "95% range " + (100 * pair[0]).toFixed(1) + " to " + (100 * pair[1]).toFixed(1) : ""; }
+function when(text) { return text ? new Date(text).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""; }
+
+function rater() { return raterBox.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""); }
+try { raterBox.value = localStorage.getItem("rater") || ""; } catch (error) { /* private window: the name is typed each time */ }
+// The name can also be given in the address, as http://127.0.0.1:8765/?rater=sf
+if (new URLSearchParams(location.search).get("rater")) raterBox.value = new URLSearchParams(location.search).get("rater");
+raterBox.addEventListener("change", () => {
+  try { localStorage.setItem("rater", raterBox.value.trim()); } catch (error) { /* as above */ }
+  route();
+});
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({ error: "The rater program gave an answer that could not be read." }));
+  if (!response.ok) throw new Error(data.error || "Something went wrong (" + response.status + ").");
+  return data;
+}
+function query(folder, extra) {
+  return "?" + new URLSearchParams(Object.assign({ folder: folder, rater: rater() }, extra || {})).toString();
+}
+function show(...nodes) { fill(main, nodes); }
+function problem(error) { show(el("p", { class: "message warn", role: "alert" }, error.message || String(error))); }
+function pagehead(title, ...sub) {
+  // The title every view starts with, and a line beside it saying what is being looked at
+  return el("div", { class: "pagehead" }, el("h2", { class: "title" }, title), sub.length ? el("p", { class: "sub" }, sub) : "");
+}
+function num(value, places) { return value === null || value === undefined ? "n/a" : value.toFixed(places === undefined ? 2 : places); }
+function plural(count, word) { return count + " " + word + (count === 1 ? "" : "s"); }
+
+async function route() {
+  if (leaveView) { leaveView(); leaveView = null; }
+  const [, view, id] = (location.hash || "#/").split("/");
+  const folder = id ? decodeURIComponent(id) : null;
+  // Which of the two places in the header this is, and the name on the browser tab
+  const names = { rate: "Rating", compare: "Comparison", statistics: "Statistics" };
+  for (const [place, link] of [["recordings", "nav-recordings"], ["statistics", "nav-statistics"]]) {
+    if ((view === "statistics") === (place === "statistics")) document.getElementById(link).setAttribute("aria-current", "page");
+    else document.getElementById(link).removeAttribute("aria-current");
+  }
+  document.title = (names[view] ? names[view] + " · " : "") + "Ad rater";
+  try {
+    if (view === "rate" && folder) await rateView(folder);
+    else if (view === "compare" && folder) await compareView(folder);
+    else if (view === "statistics") await statisticsView();
+    else await listView();
+  } catch (error) { problem(error); }
+}
+window.addEventListener("hashchange", route);
+
+// ------------------------------ the list of recordings ------------------------------
+
+function detectorCell(recording, refresh) {
+  // How the detector stands for one recording, without saying what it found
+  const job = recording.detector;
+  const lines = [];
+  if (recording.logs.collector) lines.push(el("div", { class: "line" }, el("span", { class: "tag done" }, "collector's log")));
+  if (recording.logs.recording) lines.push(el("div", { class: "line" }, el("span", { class: "tag done" }, "run over recording")));
+  if (job && job.state === "running") lines.push(el("div", { class: "line" }, el("span", { class: "tag busy" }, "running " + Math.round(100 * job.progress) + "%"), el("div", { class: "meter" }, el("div", { style: "width:" + Math.round(100 * job.progress) + "%" })), el("div", { class: "soft" }, job.message)));
+  else if (job && job.state === "failed") lines.push(el("div", { class: "line soft" }, "Failed: " + job.message));
+  else if (job && job.state === "done") lines.push(el("div", { class: "line soft" }, job.message));
+  if (!recording.logs.collector && !recording.logs.recording && !(job && job.state === "running")) lines.push(el("div", { class: "line" }, el("span", { class: "tag" }, "not run yet")));
+  if (!(job && job.state === "running")) {
+    lines.push(el("div", { class: "line" }, el("button", { class: recording.has_log ? "small ghost quiet" : "small", disabled: !recording.parts.length, title: "Reads the recording about once a second with the collector's ad detector. Takes roughly a third as long as the recording.", onclick: async () => {
+      if (recording.logs.recording && !confirm("Run the detector over this recording again? The earlier run is replaced.")) return;
+      try { await api("/api/detect" + query(recording.id), { method: "POST" }); } catch (error) { alert(error.message); }
+      refresh();
+    } }, recording.logs.recording ? "Run again" : recording.logs.collector ? "Run over the recording too" : "Run detector")));
+  }
+  return lines;
+}
+
+async function listView() {
+  const recordings = await api("/api/recordings");
+  // While the detector is running, the list is fetched again every couple of seconds to show how far it is
+  if (recordings.some((recording) => recording.detector && recording.detector.state === "running")) {
+    const timer = setTimeout(route, 2000);
+    leaveView = () => clearTimeout(timer);
+  }
+  const me = rater();
+  const nodes = [
+    pagehead("Recordings", recordings.length ? plural(recordings.length, "recording") : ""),
+    el("p", { class: "lede" }, "Rate a recording, then compare your rating with the detector. What the detector found stays hidden until you mark your rating as finished.")
+  ];
+  if (!me) nodes.push(el("p", { class: "message warn" }, "Type your initials in the “Rating as” box at the top right before starting. Your ratings are saved under that name."));
+  if (!recordings.length) {
+    nodes.push(el("p", { class: "message" }, "No recordings were found. Record a session by adding --record to the collector, or record the phone by itself with python -m tiktok_scraper.Core.recorder."));
+    show(...nodes);
+    return;
+  }
+  const rows = recordings.map((recording) => {
+    const mine = recording.raters.find((entry) => entry.rater === me);
+    const others = recording.raters.filter((entry) => entry.rater !== me);
+    const link = "#/rate/" + encodeURIComponent(recording.id);
+    const done = mine && mine.finished;
+    // One main thing to do next for each recording: rate it, then compare it
+    const next = !done
+      ? el("button", { class: "primary", disabled: !me || !recording.parts.length, onclick: () => { location.hash = link; } }, mine ? "Continue rating" : "Rate")
+      : [recording.has_log
+          ? el("button", { class: "primary", onclick: () => { location.hash = "#/compare/" + encodeURIComponent(recording.id); } }, "Compare with detector")
+          : el("span", { class: "soft" }, "Run the detector to compare"),
+         el("button", { onclick: () => { location.hash = link; } }, "Open rating")];
+    return el("tr", {},
+      el("td", {}, when(recording.started_at), el("div", { class: "id" }, recording.id)),
+      el("td", {}, [recording.account_label, recording.demographic, recording.location, recording.model].filter(Boolean).join(" · ") || el("span", { class: "soft" }, "recorded without the collector")),
+      el("td", {}, detectorCell(recording, route)),
+      el("td", {},
+        mine ? el("span", { class: "tag" + (mine.finished ? " done" : "") }, mine.finished ? "you: finished" : "you: started") : el("span", { class: "tag" }, "you: not started"),
+        // Other raters are named, but not how many ads they found
+        others.map((entry) => [" ", el("span", { class: "tag" + (entry.finished ? " done" : "") }, entry.rater + (entry.finished ? ": finished" : ": started"))])),
+      el("td", { class: "actions" }, el("div", { class: "row" }, next))
+    );
+  });
+  nodes.push(el("div", { class: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, el("th", {}, "Recorded"), el("th", {}, "Session"), el("th", {}, "Detector"), el("th", {}, "Ratings"), el("th", {}, el("span", { class: "hide" }, "Next step")))),
+    el("tbody", {}, rows))));
+  show(...nodes);
+}
+
+// ------------------------------ rating a recording ------------------------------
+
+async function rateView(folder) {
+  if (!rater()) { location.hash = "#/"; return; }
+  const recordings = await api("/api/recordings");
+  const recording = recordings.find((entry) => entry.id === folder);
+  if (!recording) throw new Error("There is no recording with that name.");
+  const saved = await api("/api/ratings" + query(folder));
+
+  const state = {
+    part: recording.parts[0].file,
+    ads: saved.ads.map((ad, index) => Object.assign({ key: index + 1 }, ad)),
+    nextKey: saved.ads.length + 1,
+    watched: Object.fromEntries(recording.parts.map((part) => [part.file, (saved.parts[part.file] || {}).rated_until_s || 0])),
+    lengths: {},
+    finished: saved.finished,
+    comparedAt: saved.compared_at,
+    lastTime: 0,
+    dirty: false,
+    saveTimer: null
+  };
+  const open = () => state.ads.find((ad) => ad.end_s === null || ad.end_s === undefined);
+
+  const video = el("video", { controls: true, preload: "metadata", playsinline: true });
+  const strip = el("div", { class: "strip", role: "slider", tabindex: "0", "aria-label": "Place in the recording", "aria-valuemin": "0", title: "Click to jump to that point in the recording." });
+  const ruler = el("div", { class: "ruler" });
+  const timeText = el("span", { class: "timecode" });
+  const status = el("span", { class: "soft", role: "status" });
+  const notice = el("div", { "aria-live": "polite" });
+  const adButton = el("button", { class: "ad" });
+  const marking = el("div", {});
+  const list = el("tbody", {});
+  const progress = el("div", { class: "soft" });
+  const finishRow = el("div", { class: "row" });
+  const speedRow = el("div", { class: "controls" });
+  const partPicker = recording.parts.length > 1
+    ? el("select", { onchange: (event) => loadPart(event.target.value) }, recording.parts.map((part, index) => el("option", { value: part.file }, "File " + (index + 1) + " of " + recording.parts.length + " (" + part.file + ")")))
+    : null;
+
+  function flash(text, warn) {
+    fill(notice, text ? el("p", { class: "message" + (warn ? " warn" : "") }, text) : "");
+  }
+
+  function loadPart(file, at) {
+    state.part = file;
+    state.lastTime = at || 0;
+    status.textContent = "Getting the video ready…";
+    video.src = "/video" + query(folder, { part: file });
+    video.addEventListener("loadedmetadata", () => {
+      state.lengths[file] = video.duration;
+      if (at) video.currentTime = at;
+      status.textContent = "";
+      draw();
+    }, { once: true });
+    if (partPicker) partPicker.value = file;
+    draw();
+  }
+
+  function changed() {
+    state.dirty = true;
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(save, 600);
+    draw();
+  }
+
+  async function save(extra) {
+    clearTimeout(state.saveTimer);
+    const body = {
+      finished: state.finished,
+      parts: Object.fromEntries(Object.entries(state.watched).map(([file, seconds]) => [file, { rated_until_s: seconds }])),
+      ads: state.ads.map((ad) => ({ part: ad.part, start_s: ad.start_s, end_s: ad.end_s === undefined ? null : ad.end_s, label: ad.label, unsure: ad.unsure, note: ad.note }))
+    };
+    Object.assign(body, extra || {});
+    try {
+      const result = await api("/api/ratings" + query(folder), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: true });
+      state.dirty = false;
+      state.finished = result.finished;
+      state.comparedAt = result.compared_at;
+      status.textContent = "Saved " + new Date(result.saved_at).toLocaleTimeString();
+      return true;
+    } catch (error) {
+      status.textContent = "NOT saved: " + error.message;
+      return false;
+    }
+  }
+
+  function startAd() {
+    if (state.finished) return;
+    if (open()) { flash("An ad is already being marked. Press E where it ends.", true); return; }
+    state.ads.push({ key: state.nextKey++, part: state.part, start_s: Math.round(video.currentTime * 1000) / 1000, end_s: null, label: "", unsure: false, note: "" });
+    flash("");
+    changed();
+  }
+  function endAd() {
+    if (state.finished) return;
+    const ad = open();
+    if (!ad) { flash("No ad is being marked. Press S where one starts.", true); return; }
+    if (ad.part !== state.part) { flash("The ad being marked started in another file. End it there, or delete it.", true); return; }
+    if (video.currentTime <= ad.start_s) { flash("The end has to be after the start (" + clockTenths(ad.start_s) + ").", true); return; }
+    ad.end_s = Math.round(video.currentTime * 1000) / 1000;
+    flash("");
+    changed();
+  }
+  function jump(ad, toEnd) {
+    if (ad.part !== state.part) loadPart(ad.part, toEnd && ad.end_s ? ad.end_s : ad.start_s);
+    else video.currentTime = toEnd && ad.end_s ? ad.end_s : ad.start_s;
+  }
+  function setEdge(ad, edge) {
+    if (ad.part !== state.part) { flash("That ad is in another file.", true); return; }
+    const now = Math.round(video.currentTime * 1000) / 1000;
+    if (edge === "start" && ad.end_s !== null && now >= ad.end_s) { flash("The start has to be before the end.", true); return; }
+    if (edge === "end" && now <= ad.start_s) { flash("The end has to be after the start.", true); return; }
+    ad[edge === "start" ? "start_s" : "end_s"] = now;
+    flash("");
+    changed();
+  }
+  function step(seconds) { video.pause(); video.currentTime = Math.min(video.duration || 0, Math.max(0, video.currentTime + seconds)); }
+  function speed(rate) { video.playbackRate = rate; draw(); }
+
+  function partLength(part) {
+    // A file's length: from the video once it has been loaded, else from the recording's own record
+    if (state.lengths[part.file] !== undefined) return state.lengths[part.file];
+    return part.ended_at ? (new Date(part.ended_at) - new Date(part.started_at)) / 1000 : Infinity;
+  }
+  function watchedAll() { return recording.parts.every((part) => (state.watched[part.file] || 0) >= partLength(part) - 3); }
+
+  function draw() {
+    drawStage();
+    const controls = JSON.stringify([state.finished, state.comparedAt, video.playbackRate, open() ? open().key : null]);
+    if (state.controlsKey !== controls) { state.controlsKey = controls; drawControls(); }
+    const ads = JSON.stringify([state.finished, state.ads.map((ad) => [ad.key, ad.part, ad.start_s, ad.end_s, ad.label, ad.unsure])]);
+    if (state.adsKey !== ads) { state.adsKey = ads; drawList(); }
+  }
+
+  function drawStage() {
+    // Runs several times a second while the video plays, so it only touches the clock and the strip
+    const length = state.lengths[state.part] || video.duration || 0;
+    const now = video.currentTime || 0;
+    fill(timeText, clockTenths(now), el("span", { class: "of" }, " / " + clock(length)));
+    strip.setAttribute("aria-valuemax", Math.round(length));
+    strip.setAttribute("aria-valuenow", Math.round(now));
+    strip.setAttribute("aria-valuetext", clock(now) + " of " + clock(length));
+    if (state.rulerLength !== length) { state.rulerLength = length; drawRuler(length); }
+
+    // The strip under the video: what has been watched, each marked ad, and where the video is now
+    const share = (seconds) => (length ? Math.min(100, 100 * seconds / length) : 0) + "%";
+    fill(strip, 
+      el("div", { class: "watched", style: "width:" + share(state.watched[state.part] || 0) }),
+      state.ads.filter((ad) => ad.part === state.part).map((ad) => {
+        const end = ad.end_s === null ? Math.max(now, ad.start_s) : ad.end_s;
+        return el("div", { class: "span" + (ad.end_s === null ? " open" : ""), style: "left:" + share(ad.start_s) + ";width:calc(" + share(end) + " - " + share(ad.start_s) + ")" });
+      }),
+      el("div", { class: "head", style: "left:" + share(now) }));
+    progress.textContent = "Watched " + clock(state.watched[state.part] || 0) + " of " + clock(length) + (recording.parts.length > 1 ? " in this file" : "") + ". " + state.ads.length + (state.ads.length === 1 ? " ad" : " ads") + " marked.";
+  }
+
+  function drawRuler(length) {
+    // Times along the bottom of the strip, at a spacing that gives no more than about eight of them
+    if (!length || !isFinite(length)) { fill(ruler); return; }
+    const size = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800].find((seconds) => length / seconds <= 8) || 3600;
+    const ticks = [];
+    // The last regular time is left out when it would sit on top of the end time
+    for (let at = 0; at === 0 || at <= length - size * 0.6; at += size) ticks.push(el("span", { class: "tick", style: "left:" + (100 * at / length) + "%" }, clock(at)));
+    fill(ruler, ticks, el("span", { class: "tick end" }, clock(length)));
+  }
+
+  function drawControls() {
+    // The buttons are only rebuilt when what they show changes: a button rebuilt mid-click loses the click
+    const current = open();
+    fill(adButton, current ? "Ad ends here" : "Ad starts here", el("kbd", {}, current ? "E" : "S"));
+    adButton.className = "ad" + (current ? " open" : "");
+    adButton.disabled = state.finished;
+    // A finished rating cannot be marked, so the button is put away, not greyed out
+    adButton.hidden = state.finished;
+    fill(marking, current
+      ? el("div", { class: "marking" }, "Marking an ad since ", el("span", { class: "clock" }, clockTenths(current.start_s)), el("button", { class: "small ghost", onclick: () => { state.ads = state.ads.filter((ad) => ad !== current); changed(); } }, "Cancel this start"))
+      : "");
+
+    fill(speedRow,
+      adButton,
+      el("div", { class: "group" }, el("span", { class: "label" }, "Speed"),
+        el("div", { class: "seg" }, SPEEDS.map((rate) => el("button", { class: video.playbackRate === rate ? "on" : "", "aria-pressed": String(video.playbackRate === rate), onclick: () => speed(rate) }, rate + "×")))),
+      el("div", { class: "group" }, el("span", { class: "label" }, "Step"),
+        el("div", { class: "seg" },
+          el("button", { onclick: () => step(-2) }, "−2 s"),
+          el("button", { onclick: () => step(-FRAME) }, "−1 frame"),
+          el("button", { onclick: () => step(FRAME) }, "+1 frame"),
+          el("button", { onclick: () => step(2) }, "+2 s"))));
+
+    fill(finishRow, state.finished
+      ? [el("span", { class: "tag done" }, "finished"),
+         el("button", { class: recording.has_log ? "primary" : "", disabled: !recording.has_log, onclick: () => { location.hash = "#/compare/" + encodeURIComponent(folder); } }, recording.has_log ? "Compare with detector" : "Run the detector first (from Recordings)"),
+         el("button", { onclick: reopen }, "Reopen rating")]
+      : el("button", { class: "primary", onclick: finish }, "Mark as finished"));
+  }
+
+  function drawList() {
+    // Rebuilt only when the ads change, so that typing a note is not interrupted by the video's clock
+    fill(list, state.ads.length ? state.ads.map((ad, index) => el("tr", { class: ad.end_s === null ? "current" : "" },
+      el("td", { class: "num" }, index + 1),
+      el("td", { class: "clock" },
+        el("a", { href: "#", onclick: (event) => { event.preventDefault(); jump(ad); } }, clockTenths(ad.start_s)), " – ",
+        ad.end_s === null ? "…" : el("a", { href: "#", onclick: (event) => { event.preventDefault(); jump(ad, true); } }, clockTenths(ad.end_s)),
+        recording.parts.length > 1 ? el("div", { class: "id" }, ad.part) : ""),
+      el("td", {}, el("select", { "aria-label": "What marked ad " + (index + 1) + " as an ad", disabled: state.finished, onchange: (event) => { ad.label = event.target.value; changed(); } },
+        LABELS.map((label) => el("option", { value: label, selected: (ad.label || "") === label }, label || "what marked it?")))),
+      el("td", {}, el("label", {}, el("input", { type: "checkbox", checked: !!ad.unsure, disabled: state.finished, onchange: (event) => { ad.unsure = event.target.checked; changed(); } }), " unsure")),
+      el("td", {}, el("input", { type: "text", value: ad.note || "", "aria-label": "Note on ad " + (index + 1), placeholder: "optional", disabled: state.finished, onchange: (event) => { ad.note = event.target.value; changed(); } })),
+      el("td", { class: "actions" }, el("div", { class: "row" },
+        el("button", { class: "small ghost", disabled: state.finished, title: "Move this ad's start to where the video is now", onclick: () => setEdge(ad, "start") }, "Set start"),
+        el("button", { class: "small ghost", disabled: state.finished || ad.end_s === null, title: "Move this ad's end to where the video is now", onclick: () => setEdge(ad, "end") }, "Set end"),
+        el("button", { class: "small ghost", disabled: state.finished, onclick: () => { if (confirm("Delete ad " + (index + 1) + "?")) { state.ads = state.ads.filter((other) => other !== ad); changed(); } } }, "Delete")))
+    )) : el("tr", {}, el("td", { colspan: 6, class: "empty" }, "No ads marked yet. Press S where one starts and E where it ends.")));
+  }
+
+  async function finish() {
+    if (open()) { flash("An ad has a start but no end. Mark where it ends, or cancel it, before finishing.", true); return; }
+    if (!watchedAll() && !confirm("You have not watched the whole recording. Only the part you watched will be compared with the detector. Finish anyway?")) return;
+    state.finished = true;
+    if (!(await save())) state.finished = false;
+    // The detector may have been run over the recording while it was being rated
+    try { recording.has_log = (await api("/api/recordings")).find((entry) => entry.id === folder).has_log; } catch (error) { /* keep what was known */ }
+    state.controlsKey = null;
+    flash(state.finished ? "Rating finished. You can now compare it with the detector." : "");
+    draw();
+  }
+  async function reopen() {
+    if (state.comparedAt && !confirm("You have already seen the detector's answers for this recording. You can still correct a slip, but any change is recorded with the rating. Reopen?")) return;
+    state.finished = false;
+    await save();
+    draw();
+  }
+
+  video.addEventListener("timeupdate", () => {
+    const now = video.currentTime;
+    const done = state.watched[state.part] || 0;
+    // Only time that is played through counts as watched: jumping ahead does not
+    if (!video.seeking && now > state.lastTime && now - state.lastTime < 2 * video.playbackRate + 0.5 && state.lastTime <= done + 0.5 && now > done) {
+      state.watched[state.part] = Math.round(now * 1000) / 1000;
+      state.dirty = true;
+    }
+    state.lastTime = now;
+    draw();
+  });
+  video.addEventListener("seeked", () => { state.lastTime = video.currentTime; draw(); });
+  video.addEventListener("ratechange", draw);
+  video.addEventListener("ended", () => { if (state.dirty) save(); });
+  video.addEventListener("error", () => { status.textContent = "The video could not be played. Look at the terminal the rater was started from for the reason."; });
+  strip.addEventListener("click", (event) => {
+    const box = strip.getBoundingClientRect();
+    if (video.duration) video.currentTime = video.duration * (event.clientX - box.left) / box.width;
+  });
+  adButton.addEventListener("click", () => (open() ? endAd() : startAd()));
+
+  function keys(event) {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(event.target.tagName) && event.target.type !== "checkbox") return;
+    const key = event.key.toLowerCase();
+    const actions = {
+      " ": () => (video.paused ? video.play() : video.pause()),
+      "s": startAd, "e": endAd,
+      "arrowleft": () => step(event.shiftKey ? -10 : -2), "arrowright": () => step(event.shiftKey ? 10 : 2),
+      ",": () => step(-FRAME), ".": () => step(FRAME),
+      "[": () => speed(SPEEDS[Math.max(0, SPEEDS.indexOf(video.playbackRate) - 1)] || 1),
+      "]": () => speed(SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(video.playbackRate) + 1)] || 1)
+    };
+    if (actions[key]) { event.preventDefault(); actions[key](); }
+  }
+  document.addEventListener("keydown", keys);
+  const periodic = setInterval(() => { if (state.dirty) save(); }, 15000);
+  const beforeLeaving = () => { if (state.dirty) save(); };
+  window.addEventListener("beforeunload", beforeLeaving);
+  leaveView = () => {
+    document.removeEventListener("keydown", keys);
+    window.removeEventListener("beforeunload", beforeLeaving);
+    clearInterval(periodic);
+    video.pause();
+    if (state.dirty) save();
+  };
+
+  show(
+    pagehead("Rating", when(recording.started_at), " · ", el("span", { class: "id" }, folder)),
+    notice,
+    el("div", { class: "rate" },
+      el("div", { class: "stage" }, video),
+      el("div", { class: "desk" },
+        el("div", {},
+          el("div", { class: "readout" }, timeText, status),
+          partPicker ? el("div", { style: "margin-bottom: var(--s2)" }, partPicker) : "",
+          strip, ruler,
+          el("div", { class: "legend" }, el("span", {}, el("i", {}), "watched"), el("span", {}, el("i", { class: "ad" }), "marked as an ad"))),
+        el("div", {}, speedRow, marking),
+        el("div", {},
+          el("h2", { class: "section" }, "Marked ads"),
+          el("div", { class: "scroll" }, el("table", { class: "ads" },
+            el("thead", {}, el("tr", {}, el("th", { class: "num" }, "#"), el("th", {}, "From – to"), el("th", {}, "Marked by"), el("th", {}, el("span", { class: "hide" }, "Unsure")), el("th", {}, "Note"), el("th", {}, el("span", { class: "hide" }, "Change")))),
+            list))),
+        el("div", { class: "finish" }, progress, finishRow),
+        el("div", { class: "keys" },
+          el("span", {}, el("kbd", {}, "Space"), "play or pause"),
+          el("span", {}, el("kbd", {}, "S"), el("kbd", {}, "E"), "ad starts, ad ends"),
+          el("span", {}, el("kbd", {}, "←"), el("kbd", {}, "→"), "2 seconds (with Shift, 10)"),
+          el("span", {}, el("kbd", {}, ","), el("kbd", {}, "."), "one frame"),
+          el("span", {}, el("kbd", {}, "["), el("kbd", {}, "]"), "slower, faster")))));
+  loadPart(state.part, Math.max(0, (state.watched[state.part] || 0) - 3));
+}
+
+// ------------------------------ comparing with the detector ------------------------------
+
+// One headline figure. A share (0 to 1) is also drawn as a bar; the others keep an empty one so a row of them lines up.
+function figure(big, title, detail, share) {
+  return el("div", { class: "figure" },
+    el("div", { class: "label" }, title), el("div", { class: "big" }, big),
+    el("div", { class: "meter" + (share === null || share === undefined ? " none" : "") }, el("div", { style: "width:" + Math.round(100 * (share || 0)) + "%" })),
+    el("div", { class: "soft" }, detail));
+}
+
+const LOG_NAMES = { collector: "the collector's own log, written while the session ran", recording: "the detector run over the recording afterwards" };
+
+async function compareView(folder, log) {
+  if (!rater()) { location.hash = "#/"; return; }
+  const result = await api("/api/compare" + query(folder, log ? { log: log } : {}));
+  const video = el("video", { controls: true, preload: "none", playsinline: true });
+  let loaded = null;
+  function watch(part, seconds) {
+    if (!part) return;
+    const at = Math.max(0, (seconds || 0) - 1);
+    if (loaded !== part) {
+      loaded = part;
+      video.src = "/video" + query(folder, { part: part });
+      video.addEventListener("loadedmetadata", () => { video.currentTime = at; video.play(); }, { once: true });
+    } else { video.currentTime = at; video.play(); }
+  }
+  leaveView = () => video.pause();
+  const frame = (path) => path ? el("img", { class: "frame", loading: "lazy", alt: "The screen as the detector read it", src: "/frame" + query(folder, { path: path }) }) : "";
+
+  const nodes = [pagehead("Comparison", el("span", { class: "id" }, folder))];
+  const both = result.logs_present.collector && result.logs_present.recording;
+  nodes.push(el("p", { class: "lede" }, "Compared with " + LOG_NAMES[result.log] + ". ",
+    both ? el("button", { class: "small", onclick: () => compareView(folder, result.log === "collector" ? "recording" : "collector").catch(problem) }, "Use " + (result.log === "collector" ? "the run over the recording" : "the collector's log") + " instead") : ""));
+  if (result.log === "recording") nodes.push(el("p", { class: "message" }, "A run over a recording reads each video many more times than the live collector would, and from a smaller picture. Use these figures to develop the method, not as the collector's accuracy."));
+  if (result.edited_after_comparison) nodes.push(el("p", { class: "message warn" }, "This rating was changed after its rater had seen the detector's answers."));
+  nodes.push(el("div", { class: "figures" },
+    figure(percent(result.sensitivity), "Ads caught", result.caught + " of " + result.rated_ads + " rated ads. " + range(result.sensitivity_range), result.sensitivity),
+    figure(percent(result.precision), "Flags that were right", result.right_flags + " of " + result.detector_flags + " videos flagged. " + range(result.precision_range), result.precision),
+    figure(String(result.false_flags), "False flags", percent(result.specificity) + " of " + result.ordinary_videos + " ordinary videos left alone"),
+    figure(clock(result.watched_seconds), "Watched", result.videos_compared + " logged videos compared" + (result.rated_ads_unsure ? ". " + result.rated_ads_unsure + (result.rated_ads_unsure === 1 ? " ad" : " ads") + " marked unsure; without them " + percent(result.sensitivity_sure_only) + " caught" : ""))));
+
+  const missed = result.missed_ads.length
+    ? el("div", { class: "scroll" }, el("table", {},
+        el("thead", {}, el("tr", {}, el("th", {}, "Ad"), el("th", {}, "In the recording"), el("th", {}, "Rater's mark"), el("th", {}, "What the log has there"), el("th", {}, el("span", { class: "hide" }, "Stored frame")), el("th", {}, el("span", { class: "hide" }, "Watch")))),
+        el("tbody", {}, result.missed_ads.map((ad) => el("tr", {},
+          el("td", { class: "num" }, ad.number),
+          el("td", { class: "clock" }, clock(ad.start_s) + " – " + clock(ad.end_s)),
+          el("td", {}, [ad.label, ad.unsure ? "unsure" : null, ad.note].filter(Boolean).join(" · ") || el("span", { class: "soft" }, "none")),
+          el("td", {}, ad.videos.length ? ad.videos.map((item) => el("div", {}, "video " + item.index + ": " + (item.account || "no account read"), el("div", { class: "soft" }, (item.caption || "").slice(0, 90)), el("div", { class: "soft" }, "closest text to a label: “" + (item.matched_text || "") + "” (" + item.match_score + ")"))) : el("span", { class: "soft" }, "no logged video at that time")),
+          el("td", {}, ad.videos.map((item) => frame(item.frame_path))),
+          el("td", {}, el("button", { class: "small", onclick: () => watch(ad.part, ad.start_s) }, "Watch")))))))
+    : el("p", { class: "soft" }, "None. Every ad the rater marked was logged as an ad.");
+  const falseFlags = result.false_flag_videos.length
+    ? el("div", { class: "scroll" }, el("table", {},
+        el("thead", {}, el("tr", {}, el("th", {}, "Video"), el("th", {}, "In the recording"), el("th", {}, "Flagged because"), el("th", {}, "Account and caption"), el("th", {}, el("span", { class: "hide" }, "Stored frame")), el("th", {}, el("span", { class: "hide" }, "Watch")))),
+        el("tbody", {}, result.false_flag_videos.map((item) => el("tr", {},
+          el("td", { class: "num" }, item.index),
+          el("td", { class: "clock" }, clock(item.at_s)),
+          el("td", {}, "“" + (item.matched_text || "") + "” read as " + (item.matched_label || "a label") + " (" + item.match_score + ")"),
+          el("td", {}, item.account || "no account read", el("div", { class: "soft" }, (item.caption || "").slice(0, 90))),
+          el("td", {}, frame(item.frame_path)),
+          el("td", {}, el("button", { class: "small", onclick: () => watch(item.part, item.at_s) }, "Watch")))))))
+    : el("p", { class: "soft" }, "None. Every video the detector flagged was an ad the rater marked.");
+
+  nodes.push(el("div", { class: "compare" },
+    el("div", {},
+      el("section", {}, el("h2", { class: "section" }, "Ads the detector missed", el("span", { class: "count" }, result.missed)), missed),
+      el("section", {}, el("h2", { class: "section" }, "Videos flagged that were not ads", el("span", { class: "count" }, result.false_flags)), falseFlags),
+      result.rated_ads_with_no_video ? el("p", { class: "soft" }, plural(result.rated_ads_with_no_video, "rated ad") + " lined up with no video in the log at all.") : "",
+      result.rated_ads_not_watched ? el("p", { class: "soft" }, plural(result.rated_ads_not_watched, "ad") + " marked beyond what was watched " + (result.rated_ads_not_watched === 1 ? "was" : "were") + " left out.") : "",
+      el("p", {}, el("a", { href: "#/rate/" + encodeURIComponent(folder) }, "Back to the rating"), " · ", el("a", { href: "#/statistics" }, "All recordings together"))),
+    video));
+  show(...nodes);
+}
+
+// ------------------------------ every rating taken together ------------------------------
+
+function dataTable(caption, columns, rows, narrow) {
+  // columns: [[heading, is it a number]]; rows: lists of cells, a row with .total set being a sum of the others.
+  // A narrow table is only as wide as what is in it, so a few short columns are not spread across the page.
+  return el("div", { class: "scroll" }, el("table", { class: "data" + (narrow ? " narrow" : "") },
+    el("caption", { class: "hide" }, caption),
+    el("thead", {}, el("tr", {}, columns.map(([heading, numeric]) => el("th", { class: numeric ? "num" : "", scope: "col" }, heading)))),
+    el("tbody", {}, rows.map((row) => el("tr", { class: row.total ? "total" : "" }, row.map((cell, index) => el("td", { class: columns[index][1] ? "num" : "" }, cell)))))));
+}
+// A share with its 95% range under it
+function shareCell(value, pair) {
+  return [percent(value), pair ? el("div", { class: "range" }, (100 * pair[0]).toFixed(0) + " to " + (100 * pair[1]).toFixed(0)) : ""];
+}
+function kappaCell(agreement) {
+  return [num(agreement.kappa), agreement.kappa_range ? el("div", { class: "range" }, num(agreement.kappa_range[0]) + " to " + num(agreement.kappa_range[1])) : ""];
+}
+
+async function statisticsView(log) {
+  if (!rater()) {
+    show(pagehead("Statistics"), el("p", { class: "message warn" }, "Type your initials in the “Rating as” box at the top right. The figures only cover recordings you have finished rating, so the page needs to know who is looking."));
+    return;
+  }
+  const address = "/api/statistics?" + new URLSearchParams(Object.assign({ rater: rater() }, log ? { log: log } : {})).toString();
+  const figures = await api(address);
+  const all = figures.detector.all;
+  const nodes = [pagehead("Statistics", plural(figures.recordings, "recording") + " · " + plural(figures.ratings, "finished rating"))];
+  if (figures.held_back.length) nodes.push(el("p", { class: "message" }, plural(figures.held_back.length, "recording") + (figures.held_back.length === 1 ? " is" : " are") + " left out because you have not finished rating " + (figures.held_back.length === 1 ? "it" : "them") + ". Figures for a recording are only shown to someone who has rated it."));
+  if (!figures.recordings) {
+    nodes.push(el("p", { class: "lede" }, "Nothing to show yet. Once you finish rating a recording it is counted here, together with everyone else who has rated it."));
+    show(...nodes);
+    return;
+  }
+
+  // ---- the detector against the raters ----
+  const detector = [el("h2", { class: "section" }, "The detector against the raters")];
+  const kinds = { collector: "Collector's own log", recording: "Run over the recording" };
+  if (figures.logs.collector && figures.logs.recording) {
+    detector.push(el("div", { class: "group", style: "margin-bottom: var(--s4)" }, el("span", { class: "label" }, "Detector log"),
+      el("div", { class: "seg" }, Object.keys(kinds).map((kind) => el("button", { class: figures.log === kind ? "on" : "", "aria-pressed": String(figures.log === kind), onclick: () => statisticsView(kind).catch(problem) }, kinds[kind] + " (" + figures.logs[kind] + ")")))));
+  } else {
+    detector.push(el("p", { class: "lede" }, "Against " + LOG_NAMES[figures.log] + ", in " + plural(figures.logs[figures.log], "recording") + "."));
+  }
+  if (figures.log === "recording") detector.push(el("p", { class: "message" }, "A run over a recording reads each video many more times than the live collector would, and from a smaller picture. Use these figures to develop the method, not as the collector's accuracy."));
+  if (!all.ratings) {
+    detector.push(el("p", { class: "soft" }, "None of the recordings you have rated has this kind of detector log."));
+  } else {
+    detector.push(el("div", { class: "figures" },
+      figure(percent(all.sensitivity), "Ads caught", all.caught + " of " + all.rated_ads + " rated ads. " + range(all.sensitivity_range), all.sensitivity),
+      figure(percent(all.precision), "Flags that were right", all.right_flags + " of " + all.detector_flags + " videos flagged. " + range(all.precision_range), all.precision),
+      figure(percent(all.specificity), "Ordinary videos left alone", (all.ordinary_videos - all.false_flags) + " of " + all.ordinary_videos + ". " + range(all.specificity_range), all.specificity),
+      figure(num(all.agreement.kappa), "Agreement with the raters", "Cohen's kappa over " + plural(all.videos, "video") + (all.agreement.kappa_range ? ". 95% range " + num(all.agreement.kappa_range[0]) + " to " + num(all.agreement.kappa_range[1]) : ""))));
+    const everyone = figures.detector.by_rater.map((counts) => [counts.rater, counts]);
+    if (everyone.length > 1) everyone.push(["All ratings", all]);
+    const rowsOf = (cells) => everyone.map(([name, counts]) => Object.assign(cells(name, counts), { total: counts === all && everyone.length > 1 }));
+    detector.push(dataTable("The detector against each rater", [["Rater"], ["Ratings", true], ["Videos", true], ["Ads marked", true], ["Caught", true], ["Ads caught", true],
+      ["Flagged", true], ["False flags", true], ["Flags right", true], ["Left alone", true], ["Kappa", true]],
+      rowsOf((name, counts) => [name, counts.ratings, counts.videos, counts.rated_ads, counts.caught, shareCell(counts.sensitivity, counts.sensitivity_range),
+        counts.detector_flags, counts.false_flags, shareCell(counts.precision, counts.precision_range), shareCell(counts.specificity, counts.specificity_range), kappaCell(counts.agreement)])));
+    const notes = [];
+    if (all.ratings > figures.logs[figures.log]) notes.push("A recording that two people rated is counted once for each of them in “All ratings”.");
+    if (all.rated_ads_unsure) notes.push("Leaving out the " + plural(all.rated_ads_unsure, "ad") + " marked unsure, " + percent(all.sensitivity_sure_only) + " were caught.");
+    if (all.rated_ads_with_no_video) notes.push(plural(all.rated_ads_with_no_video, "rated ad") + " lined up with no video in the log at all, and count as missed.");
+    if (all.edited_after_comparison) notes.push(plural(all.edited_after_comparison, "rating") + " changed after the rater had seen the answers " + (all.edited_after_comparison === 1 ? "is" : "are") + " included.");
+    const agreed = figures.detector.agreed, disputed = figures.detector.disputed;
+    if (agreed.videos) notes.push("Where every rater of a recording agreed (" + plural(agreed.videos, "video") + "), the detector flagged " + agreed.ads_flagged + " of " + agreed.ads + " ads and " + agreed.ordinary_flagged + " of " + agreed.ordinary + " ordinary videos.");
+    if (disputed.videos) notes.push("The raters disagreed about " + plural(disputed.videos, "video") + ". The detector flagged " + disputed.flagged + " of them, which agrees with " + disputed.by_rater.map((side) => side.rater + " on " + side.detector_agreed + " of " + side.videos).join(" and with ") + ".");
+    notes.forEach((note) => detector.push(el("p", { class: "note soft" }, note)));
+
+    // What the study measures in the end, and how far the detector's count is from a person's
+    detector.push(el("h3", { class: "sub" }, "Ads per 100 videos"));
+    const signed = (value) => (value > 0 ? "+" : value < 0 ? "−" : "") + Math.abs(value).toFixed(1);
+    detector.push(dataTable("Ads per 100 videos, by the rater's count and by the detector's", [["Rater"], ["Videos", true], ["By the rater", true], ["By the detector", true], ["Detector minus rater", true]],
+      rowsOf((name, counts) => [name, counts.videos, num(counts.ads_per_100_rater, 1), num(counts.ads_per_100_detector, 1),
+        counts.videos ? signed(counts.ads_per_100_detector - counts.ads_per_100_rater) : "n/a"]), true));
+
+    if (figures.detector.by_label.length) {
+      detector.push(el("h3", { class: "sub" }, "Rated ads, by what marked them as ads"));
+      detector.push(dataTable("Rated ads by label", [["Marked by"], ["Ads", true], ["Caught", true], ["Missed", true], ["Ads caught", true], [el("span", { class: "hide" }, "Share caught, as a bar")]],
+        figures.detector.by_label.map((label) => [label.label, label.rated, label.caught, label.rated - label.caught, shareCell(label.sensitivity, label.sensitivity_range),
+          el("div", { class: "meter" }, el("div", { style: "width:" + Math.round(100 * (label.sensitivity || 0)) + "%" }))]), true));
+    }
+    if (figures.detector.flags_by_label.length) {
+      detector.push(el("h3", { class: "sub" }, "Detector flags, by the label it read"));
+      detector.push(dataTable("Detector flags by label", [["Label read"], ["Flags", true], ["Right", true], ["False", true], ["Flags right", true]],
+        figures.detector.flags_by_label.map((reason) => [reason.label, reason.flags, reason.right, reason.flags - reason.right, shareCell(reason.precision, reason.precision_range)]), true));
+    }
+  }
+  nodes.push(el("section", {}, detector));
+
+  // ---- rater against rater ----
+  const between = [el("h2", { class: "section" }, "Rater against rater")];
+  if (!figures.pairs.length) {
+    between.push(el("p", { class: "lede" }, "No recording has been finished by two people yet. When one has, this shows which ads both marked, how far apart their marks are, and their agreement video by video."));
+  } else {
+    if (figures.alpha.alpha !== null) between.push(el("p", { class: "lede" }, "Krippendorff's alpha over the " + plural(figures.alpha.videos, "video") + " that more than one person judged: ", el("strong", {}, num(figures.alpha.alpha)), "."));
+    between.push(el("h3", { class: "sub" }, "Ad by ad"));
+    between.push(dataTable("Raters compared ad by ad", [["Raters"], ["Recordings", true], ["Both watched", true], ["Both marked", true], ["Only the first", true], ["Only the second", true], ["Agreement on ads", true],
+      ["Start differs by", true], ["End differs by", true], ["Same label", true], ["Ad time shared", true]],
+      figures.pairs.map((pair) => [pair.first + " and " + pair.second, pair.recordings, clock(pair.shared_seconds), pair.matched, pair.first_only, pair.second_only, percent(pair.ad_agreement),
+        pair.median_start_difference_s === null ? "n/a" : num(pair.median_start_difference_s, 1) + " s", pair.median_end_difference_s === null ? "n/a" : num(pair.median_end_difference_s, 1) + " s",
+        pair.labels_compared ? pair.labels_same + " of " + pair.labels_compared : "n/a", percent(pair.time_overlap)])));
+    if (figures.pairs.some((pair) => pair.videos.total)) {
+      between.push(el("h3", { class: "sub" }, "Video by video"));
+      between.push(dataTable("Raters compared video by video", [["Raters"], ["Videos", true], ["Both: ad", true], ["Only the first", true], ["Only the second", true], ["Both: not an ad", true],
+        ["Agree", true], ["Kappa", true], ["Agree on ads", true], ["Agree on ordinary videos", true]],
+        figures.pairs.filter((pair) => pair.videos.total).map((pair) => [pair.first + " and " + pair.second, pair.videos.total, pair.videos.both, pair.videos.first_only, pair.videos.second_only, pair.videos.neither,
+          percent(pair.videos.agreement), kappaCell(pair.videos), percent(pair.videos.positive_agreement), percent(pair.videos.negative_agreement)])));
+    }
+  }
+  nodes.push(el("section", { class: "block" }, between));
+
+  // ---- each rater ----
+  nodes.push(el("section", { class: "block" }, el("h2", { class: "section" }, "Each rater"),
+    dataTable("Each rater's ratings", [["Rater"], ["Recordings", true], ["Watched", true], ["Ads marked", true], ["Unsure", true], ["Ads an hour", true], ["Median ad length", true], ["Marked by"], ["Changed after seeing answers", true]],
+      figures.raters.map((person) => [person.rater, person.recordings, clock(person.watched_seconds), person.ads, person.unsure, num(person.ads_per_hour, 1),
+        person.median_ad_seconds === null ? "n/a" : num(person.median_ad_seconds, 1) + " s",
+        Object.entries(person.labels).sort((one, other) => other[1] - one[1]).map(([label, count]) => label + " " + count).join(", ") || el("span", { class: "soft" }, "no ads"),
+        person.edited_after_comparison]))));
+
+  // ---- recording by recording ----
+  const recordingRows = [];
+  figures.by_recording.forEach((recording) => recording.ratings.forEach((rating, index) => recordingRows.push([
+    index === 0 ? [when(recording.started_at), el("div", { class: "id" }, recording.id)] : "",
+    rating.rater, clock(rating.watched_seconds), rating.ads,
+    rating.caught === undefined ? "" : rating.caught, rating.missed === undefined ? "" : rating.missed, rating.false_flags === undefined ? "" : rating.false_flags,
+    rating.rater === rater() && recording.logs[figures.log] ? el("a", { href: "#/compare/" + encodeURIComponent(recording.id) }, "Comparison") : ""])));
+  nodes.push(el("section", { class: "block" }, el("h2", { class: "section" }, "Recording by recording"),
+    dataTable("Each rating of each recording", [["Recording"], ["Rater"], ["Watched", true], ["Ads marked", true], ["Caught", true], ["Missed", true], ["False flags", true], [el("span", { class: "hide" }, "Open")]], recordingRows)));
+
+  nodes.push(el("details", {}, el("summary", {}, "How these are worked out"), el("ul", {},
+    el("li", {}, "A video in the detector's log is a rated ad when the two overlap by at least " + Math.round(100 * figures.overlap_share) + "% of the shorter one. An ad is caught when a video that is it was flagged. Only what a rater watched is compared."),
+    el("li", {}, "The ranges under the shares are 95% Wilson ranges."),
+    el("li", {}, "Kappa is Cohen's kappa, video by video, with the usual large-sample 95% range. Ads are rare, so agreement on ads and on ordinary videos is also given separately."),
+    el("li", {}, "Two raters' marks are the same ad under the same overlap rule, and only the part of a recording both watched is compared. “Agreement on ads” is the share of all their marks that the other also made."),
+    el("li", {}, "Krippendorff's alpha takes all raters at once, over the videos more than one of them judged."),
+    el("li", {}, "Ads per 100 videos is what the study measures in the end: by the rater's count and by the detector's, over the same videos.")),
+    el("p", {}, el("a", { href: address, target: "_blank", rel: "noopener" }, "Open these figures as JSON"), ", or print them with ", el("kbd", {}, "python -m tiktok_scraper.Rater.server --statistics"), ".")));
+  show(...nodes);
+}
+
+route();
+</script>
+</body>
+</html>

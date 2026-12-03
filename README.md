@@ -40,12 +40,6 @@ git clone https://github.com/SpotOnSpenny/TikTok_Scraper.git
 cd TikTok_Scraper
 ```
 
-Until the phone work is merged into `main`, switch to its branch:
-
-```
-git checkout per-impression-log
-```
-
 ### 2. Create the Python environment
 
 The collector is tested on Python 3.12, and one of its parts does not work on 3.13. The conda
@@ -95,6 +89,7 @@ Copy `src/.envexample` to a new file called `src/.env` and open it in a text edi
 | `PAPERTRAIL_PORT` | The Papertrail port number, for the 15-minute progress messages. Leave empty to go without them |
 | `LOGGING_LEVEL` | `info` |
 | `ADB_PATH` | Leave empty unless `adb` is not on the PATH; then the full path to `adb.exe` |
+| `SCRCPY_PATH` | Only for [recording whole sessions](#recording-a-whole-session). Leave empty unless `scrcpy` is not on the PATH; then the full path to `scrcpy.exe` |
 
 Leave the other lines empty to use the defaults. They are explained under [Settings](#settings).
 `src/.env` holds secrets and is never committed to git.
@@ -177,6 +172,11 @@ python -m tiktok_scraper.Core.supervise --hours 2 --city calgary --demographic 1
 Add `--serial <serial>` when several phones are plugged in (`adb devices` lists them; the last
 few characters are enough). Ctrl+C stops the collector and the supervisor together.
 
+Add `--account <label>` to say which TikTok account is logged in, for example `--account a01`.
+Use a label of your own, not the account's real name. It is written into the session record and
+every row of the log, and it is what the [ad-rate check](#checking-an-account-is-still-getting-ads)
+groups sessions by.
+
 - After a failure it waits 30 seconds, then 60, 120, 240 and at most 300, before starting again.
 - A restarted session stops at the original end time; it does not get a fresh set of hours.
 - After more than six failures in an hour it gives up.
@@ -200,6 +200,219 @@ python -m tiktok_scraper.Core.main --interface phone --hours 2 --city calgary --
 The phone must have no screen lock for unattended running: if it locks, the collector cannot
 get back in.
 
+## Recording a whole session
+
+The collector only keeps a video of what it decides is an ad. To check that decision, a person
+needs to see everything the phone showed, including the ads the collector missed. Adding
+`--record` makes a second, separate program (scrcpy) copy the phone's screen and sound into one
+video file for the whole session. It does not pass through the ad detector, and it never touches
+the phone's screen.
+
+Install scrcpy once (version 2.1 or newer). On Windows:
+
+```
+winget install Genymobile.scrcpy
+```
+
+Close and reopen the terminal and check that `scrcpy --version` runs. Then add `--record` to any
+of the ways of starting a phone session:
+
+```
+python -m tiktok_scraper.Core.main --interface phone --hours 1 --city calgary --demographic 18M --record
+python -m tiktok_scraper.Core.supervise --hours 2 --city calgary --demographic 18M --record
+python tools/phone_test.py --minutes 10 --record
+```
+
+The session folder then also holds:
+
+| File | Contents |
+|---|---|
+| `recording.mkv` | Everything the phone showed, with sound on Android 11 and newer. About 1.4 GB an hour. Opens in VLC |
+| `recording.json` | When the video started and ended, by this computer's clock, and any warnings (for example that sound could not be recorded). The same details are in `session.json` |
+
+To find a moment from the log in the video, subtract the recording's `started_at` from the
+row's `shown_at`: a video shown at 14:05:30 in a recording that started at 14:00:10 is 5 minutes
+20 seconds in. If the phone drops off USB for a moment, the recording carries on in
+`recording_2.mkv`, with its own start time.
+
+While a session is being recorded, the phone's sound comes out of the recording and not the
+phone's speaker.
+
+To record the phone by itself, with someone scrolling by hand and no collector running, run this
+from the `src` folder. It records until Ctrl+C, into `src/Output/recordings`:
+
+```
+python -m tiktok_scraper.Core.recorder --minutes 30
+```
+
+Recordings show other people's videos, like the frames do. They stay on the collection computer
+and are never committed to git.
+
+## Rating a recording by hand
+
+To measure how well the detector finds ads, a person watches a session recording, marks every
+ad, and the marks are compared with the detector's log. The rater is a small web page that runs
+on this computer only. From the `src` folder:
+
+```
+python -m tiktok_scraper.Rater.server
+```
+
+Then open `http://127.0.0.1:8765` in a browser. It lists every recording in `src/Output`.
+
+1. Type your initials in the **Rating as** box at the top right. Your ratings are saved under
+   that name, so two people can rate the same recording separately.
+2. If the recording's **Detector** column says *not run yet*, click **Run detector** (see
+   [below](#running-the-detector-over-a-recording)). It runs in the background, so you can
+   start rating straight away.
+3. Click **Rate** on the recording and play the video.
+4. When an ad comes on, pause, step back to its first moment and press **S** (or the big
+   button). At its last moment press **E**. Each ad appears in the list, where you can say
+   what marked it as an ad, tick **unsure**, add a note, move its start or end, or delete it.
+5. Watch to the end and click **Mark as finished**. Ratings are saved as you go, so you can
+   stop and carry on later.
+6. Click **Compare with detector**.
+7. Open **Statistics** at the top for every recording taken together (see
+   [below](#statistics-over-every-recording)).
+
+| Key | Does |
+|---|---|
+| Space | Play or pause |
+| S, E | Ad starts here, ad ends here |
+| Left, Right | Back or forward 2 seconds (10 with Shift) |
+| `,` and `.` | Back or forward one frame |
+| `[` and `]` | Slower or faster (0.5× to 3×) |
+
+The comparison shows the share of rated ads the detector caught, the share of the detector's
+flags that were right, each with a 95% range, and two lists: the ads it missed and the videos it
+flagged that were not ads. Each has the stored frame and a **Watch** button that plays that
+moment. The same figures print in the terminal with:
+
+```
+python -m tiktok_scraper.Rater.server --compare <session folder name> --rater <initials>
+```
+
+How the comparison is kept fair:
+
+- The detector's answers are not shown anywhere until a rating is marked finished, and the list
+  of recordings does not show how many ads another rater found.
+- Only the part of the recording that was played through is compared. Jumping ahead does not
+  count as watching, and an ad marked beyond what was watched is left out.
+- A rating can be reopened after the comparison to correct a slip, but any change made after
+  seeing the detector's answers is recorded in the rating file and shown on the comparison.
+- A logged video counts as a rated ad when the two overlap by at least half of the shorter one,
+  so a mark that runs a second into the next video does not claim that video.
+
+Ratings are saved in the recording's folder as `ratings_<initials>.json`. The first time a
+recording is opened, a copy that browsers can play (`recording.mkv.rater.mp4`) is made beside
+it.
+
+### Running the detector over a recording
+
+A session recorded with `--record` already has the collector's log to compare with. A recording
+of hand scrolling has none, so the detector is run over the recording itself: **Run detector**
+on the page, or from the `src` folder:
+
+```
+python -m tiktok_scraper.Rater.server --detect recordings/<folder name>
+```
+
+It looks at the recording about once a second, reads each look the way the collector reads the
+phone (same part of the screen, same OCR engine, same label rules), and starts a new video
+whenever the account and caption change. It takes roughly a third as long as the recording, and
+writes `impressions_from_recording.jsonl` and `frames_from_recording/` beside it. Only one runs
+at a time. The page shows how far it has got and how many videos it found, never what it flagged.
+
+This lets a real account be scored without the collector ever driving it. But it is not the
+collector running live, and its figures should be used to develop the method, not quoted as the
+collector's accuracy:
+
+- A video left on screen for 20 seconds is read about 20 times here. The collector would read it
+  twice and move on, so a label that appears late has more chances of being seen here.
+- A new video is recognised only by its text changing. The collector also knows when it swiped.
+- The recording is smaller and more compressed than the phone's live picture.
+- A change of video is noticed at the next look, so start and end times can be a second late.
+
+When a session has both logs, the comparison uses the collector's own and offers a button to
+switch to the run over the recording.
+
+### Statistics over every recording
+
+The **Statistics** page takes every finished rating together. It has four parts:
+
+- **The detector against the raters.** Ads caught, flags that were right and ordinary videos
+  left alone, each with a 95% range, and Cohen's kappa video by video, for each rater and for
+  all ratings together. Below that: ads per 100 videos by the rater's count and by the
+  detector's, rated ads broken down by what marked them, and the detector's flags broken down by
+  the label it read. Where two people rated a recording, it also says how the detector did on
+  the videos they agreed about, and whose side it took on the ones they did not.
+- **Rater against rater**, for each pair who finished the same recording: the ads both marked
+  and the ones only one did, how far apart their start and end marks are, whether they gave the
+  same label, their agreement video by video (kappa, and agreement on ads and on ordinary videos
+  separately), and Krippendorff's alpha over all raters.
+- **Each rater**: recordings rated, time watched, ads marked, how many were unsure, and what
+  marked them.
+- **Recording by recording**, with a link to each comparison.
+
+The same figures print in the terminal, or as JSON for analysis:
+
+```
+python -m tiktok_scraper.Rater.server --statistics
+python -m tiktok_scraper.Rater.server --statistics --json > statistics.json
+```
+
+Things to know when reading them:
+
+- The page only counts recordings that the person looking has finished rating, and says how many
+  it left out. Otherwise it would show a rater what the detector, or another rater, found in a
+  recording they have yet to rate. Looking at the page is recorded in your ratings the same way
+  a comparison is. From the terminal, `--statistics` counts every recording unless `--rater` is
+  given, so do not run it without `--rater` if you still have recordings to rate.
+- The collector's own log and a run over the recording are never added together. The page counts
+  one kind and has a switch when both exist; in the terminal, use `--log collector` or
+  `--log recording`.
+- A recording that two people rated is counted once for each of them in "All ratings".
+- Two raters are compared only over the part of a recording both watched.
+
+### Trying the rater out without a real recording
+
+To try the page before there is a real recording to rate, a session collected earlier can be
+turned back into one. From the repository folder:
+
+```
+python tools/make_test_recording.py <session folder name>
+```
+
+It puts the session's videos back in the order they were seen: each ordinary video is its stored
+frame held for five seconds, and each ad is the clip the collector kept of it. The result goes in
+`src/Output/rater_test`, which the rater does not list by default, so test ratings never end up
+among real ones. Serve it from the `src` folder with:
+
+```
+python -m tiktok_scraper.Rater.server --output Output/rater_test --port 8798
+```
+
+It is for trying the page, not for measuring anything: the stills do not move and there is no
+sound.
+
+## Checking an account is still getting ads
+
+An account can stop being shown ads. Two test accounts went from more than 10 ads per 100 videos
+to none within a day, and nothing in one session's output makes that obvious. After each day's
+sessions, run this from the repository folder:
+
+```
+python tools/ad_rate.py
+```
+
+It prints, for each account, the videos, ads and ads per 100 videos for every day, and the same
+for the newest 100 or so videos. It prints a warning when an account's rate has fallen below a
+third of its best earlier day. Stop collecting on that account and look at it by hand before
+running more sessions. `--sessions` lists each session, and `--account a01` shows one account.
+
+Sessions started without `--account` are grouped by demographic, city and phone, which is only
+right if one account was used on that phone.
+
 ## What a session produces
 
 Each run creates one folder in `src/Output`, named with the start time, demographic, city and
@@ -210,7 +423,7 @@ the last four characters of the phone's serial number. It contains:
 | `impressions.jsonl` | One line per video: when it appeared and was left, how long it was on screen, the account and caption that were read, whether it was an ad and which label showed it, the swipe, and how the screen was read |
 | `frames/` | One screenshot per video, numbered to match the log |
 | `Data Key.csv` | One line per ad that was recorded |
-| `session.json` | The phone model, Android and TikTok versions, the location, the phone's public network (and the computer's, separately), the settings used, the version of the collector, and when and why the session ended |
+| `session.json` | The account label, the phone model, Android and TikTok versions, the seed the swipes were drawn from, the location, the phone's public network (and the computer's, separately), the settings used, the version of the collector, and when and why the session ended |
 
 Recorded ads are uploaded to the S3 bucket as `<time>_<demographic>_<city>.mp4` and then removed
 from the computer. If an upload fails, the recording stays in the session folder.
@@ -248,6 +461,7 @@ All of these go in `src/.env`. Empty means the default.
 | `OCR_THREADS` | `4` | Processor threads the fast OCR engine may use. More is not faster: on a 12-core laptop a read took 0.5 s on 4 threads and 1.2 s on all of them |
 | `SCREEN_READER` | `ocr` | `ocr` reads a screenshot and asks the phone for its on-screen text only when the screenshot shows nothing. `ui` asks the phone first, which is exact but takes about 5 seconds a read |
 | `PHONE_STREAM` | on | The phone's screen is watched as live video, which is much quicker than asking for a screenshot at every read. `0` uses screenshots. Screenshots are also used automatically if the live video cannot start |
+| `SWIPE_RANDOM` | on | Each swipe to the next video is drawn afresh: its start point, length, lean and speed all vary within set limits, and the swipe sent is written in the log. `0` sends the same straight swipe every time |
 | `UPLOAD_ADS` | on | `0` keeps recorded ads in the session folder and uploads nothing. For test runs |
 
 ## Troubleshooting
@@ -288,7 +502,7 @@ AWS key or bucket name in `src/.env`. The session ends once the video on screen 
 that recordings do not pile up unsent; under the supervisor it is then started again. The
 recordings that were not uploaded stay in the session folder.
 
-**`git pull` says there is no tracking information.** Run `git pull origin per-impression-log`.
+**`git pull` says there is no tracking information.** Run `git checkout main`, then `git pull origin main`.
 
 **"The phone is locked and could not be opened".** The phone has a PIN, pattern or password.
 Set its screen lock to None (Settings > Security > Screen lock); the collector does not, and
@@ -325,9 +539,13 @@ The tests need no phone, emulator or OCR engine.
 | `src/tiktok_scraper/Core/main.py` | Start-up questions, session folder, threads |
 | `src/tiktok_scraper/Core/collector.py` | The collection loop, the same for every device |
 | `src/tiktok_scraper/Core/phone.py` | An Android phone over adb |
+| `src/tiktok_scraper/Core/recorder.py` | The whole-session recording (scrcpy), for hand coding |
 | `src/tiktok_scraper/Core/bluestacks.py` | A BlueStacks window on Windows |
 | `src/tiktok_scraper/Core/impression.py` | Ad-label matching, the same-video check and the log writer |
+| `src/tiktok_scraper/Rater/` | The hand-rating web page, its local server, the comparison with the detector (`compare.py`) and the statistics over every rating (`pooled.py`) |
 | `tools/phone_test.py` | The quick test run |
+| `tools/ad_rate.py` | Ads per 100 videos for each account, by day |
+| `tools/make_test_recording.py` | Turns a collected session back into a recording, to try the rater on |
 | `tools/make_fixtures.py` | Builds test fixtures from the S3 ad videos or from session frames |
 | `tools/tune_thresholds.py` | Scores the label and same-video settings on a fixture folder |
 
@@ -335,4 +553,4 @@ Fixtures made from session frames go in `tests/fixtures/local`, which git ignore
 frames show other people's videos. Do not commit session folders or frames.
 
 On Windows with WSL, the collector can run in WSL and drive the Windows `adb.exe`: set
-`ADB_PATH` to its `/mnt/c/...` path.
+`ADB_PATH` to its `/mnt/c/...` path. The same goes for `SCRCPY_PATH` and `scrcpy.exe`.

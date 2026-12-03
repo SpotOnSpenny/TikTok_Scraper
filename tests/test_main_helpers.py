@@ -86,6 +86,11 @@ class StartingDevice:
     def close(self):
         self.asked.append("close")
 
+    serial = "ABC1234"
+
+    def describe(self):
+        return {"device_kind": "phone", "serial": self.serial}
+
 
 @pytest.fixture
 def starting(main, monkeypatch):
@@ -168,3 +173,59 @@ def test_a_mistyped_number_in_the_settings_file_is_a_wrong_setting(starting, mon
         unattended(main)
     assert stopped.value.code == main.BAD_SETTINGS
     assert "DWELL_SECONDS" in capsys.readouterr().out
+
+
+# ------------------------------ recording the whole session ------------------------------
+
+def test_recording_without_scrcpy_ends_the_run_before_the_phone_is_touched(starting, monkeypatch, capsys):
+    main, recorded = starting
+    device = StartingDevice()
+    monkeypatch.setattr(main, "choose_phone", lambda serial, ask=True: device)
+    monkeypatch.setattr(main.recorder, "scrcpy_version", mock.Mock(side_effect=RuntimeError("scrcpy was not found.")))
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main, record=True)
+    # A missing program is a wrong setting: the supervisor must not keep starting the run again
+    assert stopped.value.code == main.BAD_SETTINGS
+    assert device.asked == []
+    assert recorded[-1][0] == "session_not_started" and "scrcpy was not found" in recorded[-1][1]["reason"]
+
+
+def test_only_a_phone_session_can_be_recorded(starting, capsys):
+    main, recorded = starting
+    with pytest.raises(SystemExit) as stopped:
+        main.scrape_tiktok(interface="mobile", hours=1, city="Calgary", demographic="18M", record=True)
+    assert stopped.value.code == main.BAD_SETTINGS
+    assert "Only the phone interface can record" in capsys.readouterr().out
+
+
+def test_a_recording_that_cannot_start_stops_the_session_and_puts_the_phone_back(starting, monkeypatch):
+    main, recorded = starting
+    device = StartingDevice()
+    made = []
+
+    class FailingRecorder:
+        def __init__(self, serial, folder, seconds=None, sound=True):
+            made.append(self)
+            self.serial, self.seconds, self.stopped = serial, seconds, False
+
+        def start(self):
+            raise RuntimeError("scrcpy ended without recording anything: ERROR: Could not find any ADB device")
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(main, "choose_phone", lambda serial, ask=True: device)
+    monkeypatch.setattr(main.collector, "engine_name", lambda: "rapidocr")
+    monkeypatch.setattr(main.recorder, "scrcpy_version", lambda: (3, 1))
+    monkeypatch.setattr(main.recorder, "SessionRecorder", FailingRecorder)
+    monkeypatch.setattr(main.os, "mkdir", lambda path: None)
+    monkeypatch.setattr(main.pandas, "DataFrame", mock.MagicMock())
+    with pytest.raises(SystemExit) as stopped:
+        unattended(main, record=True)
+    assert stopped.value.code == 1
+    assert made[0].serial == "ABC1234"
+    # The recording is told to end by itself a little after the planned end of the hour-long session
+    assert 3600 < made[0].seconds <= 3600 + main.RECORDING_MARGIN_SECONDS
+    assert made[0].stopped
+    assert device.asked == ["prepare", "close"]
+    assert recorded[-1][0] == "session_not_started" and "without recording" in recorded[-1][1]["reason"]

@@ -1,6 +1,7 @@
 # Python Standard Library Dependencies
 import json
 import os
+import random
 import re
 import struct
 import subprocess
@@ -28,6 +29,15 @@ TIKTOK_PACKAGES = ["com.zhiliaoapp.musically", "com.ss.android.ugc.trill"]
 RECORDING_ON_PHONE = "/sdcard/tiktok_scraper_ad.mp4"
 UI_DUMP_ON_PHONE = "/sdcard/tiktok_scraper_ui.xml"
 SWIPE_MILLISECONDS = 300
+# Each swipe to the next video is drawn afresh within these limits, so that no two are the same line.
+# Positions are shares of the screen's width and height. The start is kept above the caption (a swipe
+# that began on the caption of a photo post did not move it) and left of the like and comment buttons
+# on the right edge. The line leans slightly left as it rises, as a right thumb's does.
+SWIPE_START_X = (0.45, 0.70)
+SWIPE_START_Y = (0.56, 0.68)
+SWIPE_LENGTH = (0.40, 0.50)
+SWIPE_LEAN = (-0.06, 0.02)
+SWIPE_MILLISECONDS_RANGE = (220, 380)
 # Android's number for 4 bytes per pixel in red, green, blue, alpha order
 RGBA_8888 = 1
 # Buttons that turn a pop-up away without agreeing to anything. A pop-up over the feed blocks every
@@ -142,10 +152,22 @@ def choose_phone(serial=None, ask=True):
     return PhoneDevice(serial)
 
 
+def random_swipes_wanted():
+    # SWIPE_RANDOM=0 in src/.env goes back to the same straight swipe every time
+    return (os.environ.get("SWIPE_RANDOM") or "").strip().lower() not in ["0", "false", "no", "off"]
+
+
 class PhoneDevice:
 
-    def __init__(self, serial):
+    def __init__(self, serial, swipe_seed=None):
         self.serial = serial
+        # The swipes are drawn from a seeded generator, and the seed goes in the session record, so the
+        # exact swipes of a session can be worked out again. None when swipes are not randomised.
+        self.swipe_seed = None
+        self.swipe_random = None
+        if random_swipes_wanted():
+            self.swipe_seed = swipe_seed if swipe_seed is not None else random.SystemRandom().randrange(2 ** 32)
+            self.swipe_random = random.Random(self.swipe_seed)
         self.size = None
         self.raw_screenshots = True
         # The installed TikTok app's package name, once looked up
@@ -329,15 +351,25 @@ class PhoneDevice:
         return nodes, self.size or dumped_size
 
     def swipe_up(self):
-        # Drag from three quarters of the way down the screen to one quarter, in the middle
+        # Drags upwards to bring the next video on. Returns what was sent, for the log.
         if self.size is None:
             self.read_frame()
         width, height = self.size
-        x = width // 2
-        y_start = (height * 3) // 4
-        y_end = height // 4
-        self.shell(f"input swipe {x} {y_start} {x} {y_end} {SWIPE_MILLISECONDS}")
-        return {"x": x, "y_start": y_start, "y_end": y_end, "duration_ms": SWIPE_MILLISECONDS}
+        if self.swipe_random is None:
+            # The same swipe every time: from three quarters of the way down to one quarter, in the middle
+            x = x_end = width // 2
+            y_start = (height * 3) // 4
+            y_end = height // 4
+            duration = SWIPE_MILLISECONDS
+        else:
+            draw = self.swipe_random.uniform
+            x = round(width * draw(*SWIPE_START_X))
+            y_start = round(height * draw(*SWIPE_START_Y))
+            y_end = round(y_start - height * draw(*SWIPE_LENGTH))
+            x_end = round(x + width * draw(*SWIPE_LEAN))
+            duration = round(draw(*SWIPE_MILLISECONDS_RANGE))
+        self.shell(f"input swipe {x} {y_start} {x_end} {y_end} {duration}")
+        return {"x": x, "y_start": y_start, "x_end": x_end, "y_end": y_end, "duration_ms": duration}
 
     def trim(self):
         # Memory trimming is an emulator feature; a phone looks after itself
@@ -392,7 +424,7 @@ class PhoneDevice:
 
     def describe(self):
         # What the session record should say about this phone. Anything that cannot be read is None.
-        details = {"device_kind": "phone", "serial": self.serial}
+        details = {"device_kind": "phone", "serial": self.serial, "swipe_seed": self.swipe_seed}
         for key, command in [
             ("model", "getprop ro.product.model"),
             ("manufacturer", "getprop ro.product.manufacturer"),

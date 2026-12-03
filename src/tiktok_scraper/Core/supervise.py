@@ -100,9 +100,15 @@ if __name__ == '__main__':
     parser.add_argument("--demographic", required=True, help="the demographic of the logged-in account")
     parser.add_argument("--interface", default="phone", choices=["phone"], help="only the phone can run unattended")
     parser.add_argument("--serial", default=None, help="which phone, when several are plugged in (see adb devices)")
+    parser.add_argument("--account", default=None, help="a label for the logged-in TikTok account, such as a01, recorded with every session")
+    parser.add_argument("--record", action="store_true", help="also record everything the phone shows, for a person to code afterwards (needs scrcpy)")
     args = parser.parse_args()
     settings = ["--interface", args.interface, "--city", args.city, "--demographic", args.demographic]
     if args.serial:
         settings += ["--serial", args.serial]
+    if args.account:
+        settings += ["--account", args.account]
+    if args.record:
+        settings.append("--record")
     outcome = supervise(settings, args.hours)
     sys.exit(0 if outcome in ("completed", "stopped by operator") else 1)
