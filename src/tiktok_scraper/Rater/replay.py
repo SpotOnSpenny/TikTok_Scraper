@@ -13,8 +13,8 @@ from tiktok_scraper.Rater import compare
 #                                        Notes:                                       #
 #######################################################################################
 # The ad detector run over a recording, after the fact. It looks at the recording about
-# once a second, reads each look the same way the collector reads the phone (the same
-# screen region, OCR engine and label rules), and writes a log in the same form as the
+# once a second, reads each look with the collector's own screen reader (the same screen
+# region, OCR engine and label rules), and writes a log in the same form as the
 # collector's, one row per video, so a person's rating can be compared with it.
 #
 # This is what lets a recording of hand scrolling be scored: nothing has to drive the
@@ -24,10 +24,13 @@ from tiktok_scraper.Rater import compare
 # as the collector's:
 #   - the collector knows when it swiped, so it knows when a new video began; here a new
 #     video is recognised only by its text changing;
-#   - a video that stays on screen for 20 seconds is read about 20 times here, where the
-#     collector would have read it twice and moved on, so a label that shows late has
-#     more chances of being seen;
-#   - the recording is smaller and more compressed than the phone's live picture;
+#   - the collector swipes on after DWELL_SECONDS (5 by default), so it never sees a label
+#     that shows later than that; here a video someone watched for 20 seconds is read for
+#     the whole 20 (once a second, which is fewer looks a second than the collector's);
+#   - the recording is smaller and more compressed than the phone's live picture, and a
+#     recording narrow enough is enlarged before it is read, which a live read never is;
+#   - when the collector reads no text from a screen it asks the phone for its text
+#     instead; a recording has only the picture, so such a look stays empty;
 #   - a change of video is noticed at the next look, so start and end times are up to a
 #     second late.
 
@@ -39,6 +42,9 @@ CONFIRM_SECONDS = 0.4
 LOG_FILE = compare.LOG_FILES["recording"]
 FRAMES_FOLDER = "frames_from_recording"
 RECORD_FILE = "detector_from_recording.json"
+# A run is built under these names and only takes the real ones when it has finished, so that a run that
+# fails or is stopped leaves the earlier run's log and frames as they were
+BEING_MADE = ".part"
 
 
 class VideoFrames:
@@ -54,19 +60,47 @@ class VideoFrames:
             self.length = float(stream.duration * stream.time_base)
         else:
             self.length = self.container.duration / 1000000 if self.container.duration else 0.0
-        # The time of the last picture read
+        # The picture on screen at the last time asked for, and the one after it, which has to be read to
+        # know that the first was still showing
+        self.held = None
+        self.held_image = None
+        self.ahead = None
+        self.ended = False
+        # How far into the file the last look was
         self.last_time = 0.0
 
-    def advance_to(self, seconds):
-        # The first picture at or after this many seconds in, as (its time, a BGR image), or None at the end.
-        # The recording only holds a picture when the screen changed, so the next one can be much later.
+    def next_picture(self):
         for frame in self.frames:
-            if frame.time is None:
-                continue
-            self.last_time = frame.time
-            if frame.time >= seconds:
-                return frame.time, frame.to_ndarray(format="bgr24")
+            if frame.time is not None:
+                return frame
+        self.ended = True
         return None
+
+    def advance_to(self, seconds):
+        # What was on screen this many seconds in, as (the time, a BGR image), or None past the end of the file.
+        # The recording only holds a picture when the screen changed. While nothing moves, the picture on
+        # screen is the last one before the time asked for, not the next one after it, which may belong to
+        # a later video. The same image object is returned for as long as the picture has not changed.
+        while not self.ended and (self.ahead is None or self.ahead.time <= seconds):
+            if self.ahead is not None:
+                self.held, self.held_image = self.ahead, None
+            self.ahead = self.next_picture()
+        at = seconds
+        if self.held is None:
+            if self.ahead is None:
+                # The file has no picture at all
+                return None
+            # Asked for a time before the first picture: the first is the nearest there is
+            self.held, self.held_image, self.ahead = self.ahead, None, None
+            at = self.held.time
+        end = max(self.length, self.held.time)
+        if self.ended and at > end:
+            self.last_time = end
+            return None
+        if self.held_image is None:
+            self.held_image = self.held.to_ndarray(format="bgr24")
+        self.last_time = at
+        return at, self.held_image
 
     def close(self):
         self.container.close()
@@ -83,7 +117,9 @@ class Still:
 
 
 def read_image(image):
-    # Reads one picture exactly as the collector reads the phone's screen
+    # Reads one picture with the collector's own screen reader. Not quite as the collector reads a phone:
+    # there is no phone to ask for its text when nothing is read, and a narrow picture is enlarged first
+    # (see the notes at the top).
     from tiktok_scraper.Core import collector
     reading = collector.read_screen(Still(image))
     flag, score, matched_text = match_label(reading["results"], width=reading["region_width"])
@@ -116,14 +152,25 @@ def note_look(log, look):
 
 def detect_part(frames, started, log, read=read_image, save=save_image, progress=None, should_stop=None):
     # Goes through one video file, opening a row in the log whenever the text on screen changes.
-    # started is the clock time (seconds since 1970) of the file's first picture.
+    # started is the clock time (seconds since 1970) of the file's first picture. Returns how many looks it took.
     wanted = 0.0
+    looks = 0
+    last_image, last_look = None, None
+
+    def look_at(image):
+        # A picture that has not changed since the last look reads the same, so it is not read again
+        nonlocal last_image, last_look
+        if last_look is None or image is not last_image:
+            last_image, last_look = image, read(image)
+        return last_look
+
     while not (should_stop and should_stop()):
         found = frames.advance_to(wanted)
         if found is None:
             break
         seconds, image = found
-        look = read(image)
+        look = look_at(image)
+        looks += 1
         if not log.has_open():
             open_video(log, started + seconds, look, save)
         elif same_video(log.current_text(), look["text"]) is not False:
@@ -137,7 +184,7 @@ def detect_part(frames, started, log, read=read_image, save=save_image, progress
                 open_video(log, started + seconds, look, save)
             else:
                 later, later_image = again
-                second = read(later_image)
+                second = look_at(later_image)
                 if same_video(log.current_text(), second["text"]) is not False:
                     # Back to the video that was already open: the odd look is dropped
                     note_look(log, second)
@@ -154,43 +201,75 @@ def detect_part(frames, started, log, read=read_image, save=save_image, progress
             progress(seconds)
     if log.has_open():
         log.close("recording_end", at=started + max(frames.last_time, 0.0))
+    return looks
 
 
-def clear(folder):
-    # Removes an earlier run's files, finished or not
-    for name in [LOG_FILE, LOG_FILE + ".part", RECORD_FILE]:
-        if os.path.exists(os.path.join(folder, name)):
-            os.remove(os.path.join(folder, name))
+def clear_unfinished(folder):
+    # Removes what a run that failed or was stopped left behind. A finished run's files are not touched.
+    if os.path.exists(os.path.join(folder, LOG_FILE + BEING_MADE)):
+        os.remove(os.path.join(folder, LOG_FILE + BEING_MADE))
+    shutil.rmtree(os.path.join(folder, FRAMES_FOLDER + BEING_MADE), ignore_errors=True)
+
+
+def put_in_place(folder, record):
+    # Gives a finished run its real names, in place of the earlier run's
+    made = os.path.join(folder, LOG_FILE + BEING_MADE)
+    rows = []
+    if os.path.exists(made):
+        with open(made, encoding="utf-8") as file:
+            rows = [json.loads(line) for line in file if line.strip()]
+    for row in rows:
+        # The rows name their frames by the folder they were first saved in
+        if row.get("frame_path"):
+            row["frame_path"] = FRAMES_FOLDER + "/" + row["frame_path"].split("/")[-1]
+    with open(made, "w", encoding="utf-8") as file:
+        for row in rows:
+            file.write(json.dumps(row) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
     shutil.rmtree(os.path.join(folder, FRAMES_FOLDER), ignore_errors=True)
+    os.makedirs(os.path.join(folder, FRAMES_FOLDER + BEING_MADE), exist_ok=True)
+    os.replace(os.path.join(folder, FRAMES_FOLDER + BEING_MADE), os.path.join(folder, FRAMES_FOLDER))
+    os.replace(made, os.path.join(folder, LOG_FILE))
+    with open(os.path.join(folder, RECORD_FILE + BEING_MADE), "w", encoding="utf-8") as file:
+        json.dump(record, file, indent=1)
+    os.replace(os.path.join(folder, RECORD_FILE + BEING_MADE), os.path.join(folder, RECORD_FILE))
 
 
 def run(folder, progress=None, should_stop=None, read=read_image, save=save_image, open_frames=VideoFrames, engine=None):
     # Runs the detector over every video file of a recording and writes its log beside the recording.
     # progress is called with the share done (0 to 1). Returns the record of the run, or None if stopped.
-    # The log only appears under its real name once the run is complete, so a half-made one is never compared.
+    # The log only appears under its real name once the run is complete, so a half-made one is never
+    # compared, and an earlier run is only replaced by one that finished.
     parts = compare.load_parts(folder)
     if not parts:
         raise ValueError("This recording has no video file.")
     began = time.time()
-    clear(folder)
-    log = ImpressionLog(folder, os.path.basename(folder), {"detector_run": "recording"}, file_name=LOG_FILE + ".part", frames_folder=FRAMES_FOLDER)
-    opened = [open_frames(os.path.join(folder, part["file"])) for part in parts]
+    clear_unfinished(folder)
+    opened = []
     try:
+        for part in parts:
+            opened.append(open_frames(os.path.join(folder, part["file"])))
+        log = ImpressionLog(folder, os.path.basename(folder), {"detector_run": "recording"}, store=(LOG_FILE + BEING_MADE, FRAMES_FOLDER + BEING_MADE))
         total = sum(frames.length for frames in opened) or 1.0
         done = 0.0
         for part, frames in zip(parts, opened):
             started = compare.parse_time(part["started_at"]).timestamp()
-            detect_part(frames, started, log, read, save, (lambda seconds, before=done: progress(min(1.0, (before + seconds) / total))) if progress else None, should_stop)
+            looks = detect_part(frames, started, log, read, save, (lambda seconds, before=done: progress(min(1.0, (before + seconds) / total))) if progress else None, should_stop)
             done += frames.length
             if should_stop and should_stop():
+                clear_unfinished(folder)
                 return None
+            if not looks:
+                # A log with nothing in it for this file would read as "the detector found no ads here" and
+                # every ad rated in it would count as missed, so the run fails instead
+                raise ValueError(f"No picture could be read from {part['file']}, so the detector cannot be run over this recording.")
+    except BaseException:
+        clear_unfinished(folder)
+        raise
     finally:
         for frames in opened:
             frames.close()
-    if not os.path.exists(log.path):
-        # Nothing could be read from the recording: an empty log, so that the comparison says so
-        open(log.path, "w", encoding="utf-8").close()
-    os.replace(log.path, os.path.join(folder, LOG_FILE))
     record = {
         "ran_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "took_seconds": round(time.time() - began, 1),
@@ -204,8 +283,7 @@ def run(folder, progress=None, should_stop=None, read=read_image, save=save_imag
         "label_cutoff": LABEL_CUTOFF,
         "same_video_threshold": SAME_VIDEO_THRESHOLD
     }
-    with open(os.path.join(folder, RECORD_FILE), "w", encoding="utf-8") as file:
-        json.dump(record, file, indent=1)
+    put_in_place(folder, record)
     return record
 
 

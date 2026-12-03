@@ -175,7 +175,8 @@ few characters are enough). Ctrl+C stops the collector and the supervisor togeth
 Add `--account <label>` to say which TikTok account is logged in, for example `--account a01`.
 Use a label of your own, not the account's real name. It is written into the session record and
 every row of the log, and it is what the [ad-rate check](#checking-an-account-is-still-getting-ads)
-groups sessions by.
+groups sessions by. Labels are stored in lower case with hyphens in place of spaces and
+underscores, so `A_01` is stored as `a-01`.
 
 - After a failure it waits 30 seconds, then 60, 120, 240 and at most 300, before starting again.
 - A restarted session stops at the original end time; it does not get a fresh set of hours.
@@ -183,8 +184,9 @@ groups sessions by.
 - It does not restart when a setting is wrong (an unknown demographic, for example).
 
 Every start, stop and restart is written to `src/Output/run_log.jsonl`, one line each, with the
-time, the session, why it ended and how many videos and ads it had seen. That file is the place
-to look to see whether the collector was running at a given time:
+time, the session, why it ended and how many videos and ads it had seen (and, for a session
+started with `--record`, whether the recording had a problem and how many files it made). That
+file is the place to look to see whether the collector was running at a given time:
 
 ```python
 import pandas
@@ -228,18 +230,26 @@ The session folder then also holds:
 | File | Contents |
 |---|---|
 | `recording.mkv` | Everything the phone showed, with sound on Android 11 and newer. About 1.4 GB an hour. Opens in VLC |
-| `recording.json` | When the video started and ended, by this computer's clock, and any warnings (for example that sound could not be recorded). The same details are in `session.json` |
+| `recording.json` | For each video file: when it started and ended, by this computer's clock, how it ended (`stopped`, `time limit`, `cut off` if scrcpy had to be ended by force, or the fault), scrcpy's exit code and any warnings (for example that sound could not be recorded). Also `problem`, if the recording stopped for good before the session did, and `failed_restarts`. The same details are in `session.json` |
 
 To find a moment from the log in the video, subtract the recording's `started_at` from the
 row's `shown_at`: a video shown at 14:05:30 in a recording that started at 14:00:10 is 5 minutes
 20 seconds in. If the phone drops off USB for a moment, the recording carries on in
-`recording_2.mkv`, with its own start time.
+`recording_2.mkv`, with its own start time. If it cannot start again straight away it keeps
+trying for about six minutes, waiting longer each time, and then gives up. The collector carries
+on either way: a recording that has stopped for good is printed, written to the run log as
+`recording_stopped`, and noted in the session's `session_end` line (`recording_problem`).
+
+Ctrl+C in the terminal does not reach scrcpy directly. The collector stops the recording itself
+so that the video file is closed properly.
 
 While a session is being recorded, the phone's sound comes out of the recording and not the
 phone's speaker.
 
 To record the phone by itself, with someone scrolling by hand and no collector running, run this
-from the `src` folder. It records until Ctrl+C, into `src/Output/recordings`:
+from the `src` folder. It records into `src/Output/recordings` for 30 minutes, or until Ctrl+C
+if that comes first. Leave `--minutes` off to record until Ctrl+C. With several phones plugged
+in, add `--serial` (the last few characters are enough):
 
 ```
 python -m tiktok_scraper.Core.recorder --minutes 30
@@ -261,7 +271,8 @@ python -m tiktok_scraper.Rater.server
 Then open `http://127.0.0.1:8765` in a browser. It lists every recording in `src/Output`.
 
 1. Type your initials in the **Rating as** box at the top right. Your ratings are saved under
-   that name, so two people can rate the same recording separately.
+   that name, so two people can rate the same recording separately. There are no accounts or
+   passwords: the page trusts the name typed, so use your own.
 2. If the recording's **Detector** column says *not run yet*, click **Run detector** (see
    [below](#running-the-detector-over-a-recording)). It runs in the background, so you can
    start rating straight away.
@@ -296,12 +307,27 @@ How the comparison is kept fair:
 
 - The detector's answers are not shown anywhere until a rating is marked finished, and the list
   of recordings does not show how many ads another rater found.
+- This rests on each rater using their own name. Because there are no accounts, someone who
+  types another rater's initials sees that rater's marks and, if that rating is finished, the
+  detector's answers. The page cannot prevent this; it is a rule for the raters to keep.
 - Only the part of the recording that was played through is compared. Jumping ahead does not
-  count as watching, and an ad marked beyond what was watched is left out.
-- A rating can be reopened after the comparison to correct a slip, but any change made after
-  seeing the detector's answers is recorded in the rating file and shown on the comparison.
+  count as watching. An ad counts when it starts inside what was watched and has an end; a
+  logged video counts when its middle is inside what was watched, or when it is one of those
+  ads.
+- A rating can be reopened after the comparison to correct a slip. If the ads (where they start
+  and end, their label, or **unsure**) or how far was watched are then changed, the rating file
+  records it and the comparison and statistics say so. Reopening and finishing again with
+  nothing changed is not recorded, and neither is editing a note.
+- A finished rating cannot be changed until it is reopened, and a save from a page that is out
+  of date (the same rating open in two tabs) is refused, not written over the newer one.
 - A logged video counts as a rated ad when the two overlap by at least half of the shorter one,
-  so a mark that runs a second into the next video does not claim that video.
+  so a mark that runs a second into the next video does not claim that video. A logged video
+  under two marks belongs to the one it shares more with.
+- In a recording made with `--record`, the collector's own behaviour gives its answers away: it
+  stays about 5 seconds on an ordinary video and about 20 seconds on one it has flagged, so a
+  rater can tell which videos were flagged before finishing. Ratings of those recordings are
+  not blind to the detector. A recording of hand scrolling, scored by running the detector over
+  it afterwards, does not have this problem.
 
 Ratings are saved in the recording's folder as `ratings_<initials>.json`. The first time a
 recording is opened, a copy that browsers can play (`recording.mkv.rater.mp4`) is made beside
@@ -317,20 +343,26 @@ on the page, or from the `src` folder:
 python -m tiktok_scraper.Rater.server --detect recordings/<folder name>
 ```
 
-It looks at the recording about once a second, reads each look the way the collector reads the
-phone (same part of the screen, same OCR engine, same label rules), and starts a new video
+It looks at what was on screen about once a second, reads each look with the collector's own
+code (same part of the screen, same OCR engine, same label rules), and starts a new video
 whenever the account and caption change. It takes roughly a third as long as the recording, and
 writes `impressions_from_recording.jsonl` and `frames_from_recording/` beside it. Only one runs
 at a time. The page shows how far it has got and how many videos it found, never what it flagged.
+A run that is stopped or fails leaves an earlier run's log and frames as they were, and a file
+that no picture can be read from fails the run instead of counting as "no ads found".
 
 This lets a real account be scored without the collector ever driving it. But it is not the
 collector running live, and its figures should be used to develop the method, not quoted as the
 collector's accuracy:
 
-- A video left on screen for 20 seconds is read about 20 times here. The collector would read it
-  twice and move on, so a label that appears late has more chances of being seen here.
+- The collector swipes on after about 5 seconds (`DWELL_SECONDS`), so it never sees a label that
+  appears later than that. A recording of someone watching a video for 20 seconds is read for
+  the whole 20.
 - A new video is recognised only by its text changing. The collector also knows when it swiped.
-- The recording is smaller and more compressed than the phone's live picture.
+- The recording is smaller and more compressed than the phone's live picture. Small pictures
+  are enlarged before they are read, which is not the same as reading the phone's own picture.
+- The collector can fall back on the text the phone itself reports when a picture cannot be
+  read. A recording has only the picture.
 - A change of video is noticed at the next look, so start and end times can be a second late.
 
 When a session has both logs, the comparison uses the collector's own and offers a button to
@@ -342,9 +374,9 @@ The **Statistics** page takes every finished rating together. It has four parts:
 
 - **The detector against the raters.** Ads caught, flags that were right and ordinary videos
   left alone, each with a 95% range, and Cohen's kappa video by video, for each rater and for
-  all ratings together. Below that: ads per 100 videos by the rater's count and by the
-  detector's, rated ads broken down by what marked them, and the detector's flags broken down by
-  the label it read. Where two people rated a recording, it also says how the detector did on
+  all ratings together. Below that: ads per 100 logged videos (the ads the rater marked, and the
+  videos the detector flagged, each divided by the videos in the log), rated ads broken down by
+  what marked them, and the detector's flags broken down by the label it read. Where two people rated a recording, it also says how the detector did on
   the videos they agreed about, and whose side it took on the ones they did not.
 - **Rater against rater**, for each pair who finished the same recording: the ads both marked
   and the ones only one did, how far apart their start and end marks are, whether they gave the
@@ -354,7 +386,8 @@ The **Statistics** page takes every finished rating together. It has four parts:
   marked them.
 - **Recording by recording**, with a link to each comparison.
 
-The same figures print in the terminal, or as JSON for analysis:
+The main figures print in the terminal. `--json` gives all of them, including the tables the
+terminal leaves out (flags by label, each recording, each rater's labels, the kappa ranges):
 
 ```
 python -m tiktok_scraper.Rater.server --statistics
@@ -367,7 +400,11 @@ Things to know when reading them:
   it left out. Otherwise it would show a rater what the detector, or another rater, found in a
   recording they have yet to rate. Looking at the page is recorded in your ratings the same way
   a comparison is. From the terminal, `--statistics` counts every recording unless `--rater` is
-  given, so do not run it without `--rater` if you still have recordings to rate.
+  given, so do not run it without `--rater` if you still have recordings to rate. Printing in
+  the terminal (`--compare`, `--statistics`) is not recorded in anyone's ratings.
+- A recording whose files cannot be read is left out and named, on the page and in the
+  terminal. A recording whose start time had to be guessed (scrcpy did not report it) is
+  pointed out, because its ads may be lined up against the log a little out of place.
 - The collector's own log and a run over the recording are never added together. The page counts
   one kind and has a switch when both exist; in the terminal, use `--log collector` or
   `--log recording`.
@@ -383,10 +420,13 @@ turned back into one. From the repository folder:
 python tools/make_test_recording.py <session folder name>
 ```
 
-It puts the session's videos back in the order they were seen: each ordinary video is its stored
-frame held for five seconds, and each ad is the clip the collector kept of it. The result goes in
-`src/Output/rater_test`, which the rater does not list by default, so test ratings never end up
-among real ones. Serve it from the `src` folder with:
+It puts the session's videos back in the order they were seen. Each ordinary video is its stored
+frame held for five seconds. Each ad is a clip the collector kept, if any are still on this
+computer: the collector deletes an ad's clip once it has been uploaded, so a session collected
+with uploads on has none, and every ad is then its stored frame too. Clips are handed to the
+ads in order, so when only some are left an ad can appear with another ad's clip. The result
+goes in `src/Output/rater_test`, which the rater does not list by default, so test ratings never
+end up among real ones. Serve it from the `src` folder with:
 
 ```
 python -m tiktok_scraper.Rater.server --output Output/rater_test --port 8798
@@ -408,7 +448,13 @@ python tools/ad_rate.py
 It prints, for each account, the videos, ads and ads per 100 videos for every day, and the same
 for the newest 100 or so videos. It prints a warning when an account's rate has fallen below a
 third of its best earlier day. Stop collecting on that account and look at it by hand before
-running more sessions. `--sessions` lists each session, and `--account a01` shows one account.
+running more sessions. `--sessions` lists each session, and `--account a01` shows one account,
+by its label or by the name the report prints for it (capitals, spaces and underscores make no
+difference).
+
+It ends with exit code 2 when an account's rate has dropped and 0 otherwise, so a script that
+runs it after each day can tell. A session whose files cannot be read is named and left out; the
+other accounts are still checked.
 
 Sessions started without `--account` are grouped by demographic, city and phone, which is only
 right if one account was used on that phone.

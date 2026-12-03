@@ -4,10 +4,6 @@ import datetime
 import glob
 import json
 import os
-import sys
-
-SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
-sys.path.insert(0, SRC)
 
 #######################################################################################
 #                                        Notes:                                       #
@@ -17,10 +13,13 @@ sys.path.insert(0, SRC)
 #   python tools/make_test_recording.py 20261124at124812_18M_calgary_02NK
 #
 # The session's videos are put back in the order they were seen. An ordinary video is
-# its stored frame held still for a few seconds; an ad is the clip the collector kept of
-# it (or its stored frame, if the session has fewer clips than ads). The result plays
-# like a short session and has real TikTok screens in it, so the detector can be run
-# over it and a person can rate it. It has no sound.
+# its stored frame held still for a few seconds. An ad is a clip the collector kept, if
+# any are still on this computer: the collector deletes each ad's clip once it has been
+# uploaded, so a session collected with uploads on has none, and every ad is then its
+# stored frame like any other video. Clips are handed to the ads in order, so when only
+# some are left an ad can be shown with another ad's clip. The result plays like a short
+# session and has real TikTok screens in it, so the detector can be run over it and a
+# person can rate it. It has no sound.
 #
 # It is for trying the rater out, not for measuring anything: the stills do not move,
 # and the stored frames are half the size of the phone's screen.
@@ -36,6 +35,7 @@ sys.path.insert(0, SRC)
 HEIGHT = 1280
 FRAMES_A_SECOND = 30
 BIT_RATE = 3_000_000
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 
 
 def even(number):
@@ -53,6 +53,8 @@ class Writer:
         self.stream.width, self.stream.height = width, height
         self.stream.pix_fmt = "yuv420p"
         self.stream.bit_rate = BIT_RATE
+        # Pictures are stored in the order they are shown, as scrcpy stores a phone's
+        self.stream.codec_context.max_b_frames = 0
         self.size = (width, height)
         self.written = 0
 
@@ -82,20 +84,26 @@ def add_still(writer, image, seconds):
 
 
 def add_clip(writer, path, seconds):
-    # The first seconds of a clip, at the recording's own frame rate whatever the clip's is
+    # The first seconds of a clip, at the recording's own frame rate whatever the clip's is.
+    # Returns how many pictures were added: none if the clip could not be read.
     import av
     wanted, last = 0, int(round(seconds * FRAMES_A_SECOND))
-    with av.open(path) as clip:
-        for frame in clip.decode(clip.streams.video[0]):
-            if frame.time is None:
-                continue
-            image = None
-            while wanted < last and frame.time >= wanted / FRAMES_A_SECOND:
-                image = frame.to_ndarray(format="bgr24") if image is None else image
-                writer.add(image)
-                wanted += 1
-            if wanted >= last:
-                break
+    try:
+        with av.open(path) as clip:
+            for frame in clip.decode(clip.streams.video[0]):
+                if frame.time is None:
+                    continue
+                image = None
+                while wanted < last and frame.time >= wanted / FRAMES_A_SECOND:
+                    image = frame.to_ndarray(format="bgr24") if image is None else image
+                    writer.add(image)
+                    wanted += 1
+                if wanted >= last:
+                    break
+    except (av.error.FFmpegError, IndexError) as error:
+        # Not a video, or one with no picture in it (a clip cut short when the collector was stopped)
+        print(f"The clip {path} could not be read ({type(error).__name__}), so it is left out.")
+    return wanted
 
 
 def build(session, target, still_seconds=5.0, clip_seconds=12.0, now=None):
@@ -109,20 +117,35 @@ def build(session, target, still_seconds=5.0, clip_seconds=12.0, now=None):
         raise ValueError("That session has no stored frames to build a recording from.")
     # The collector names each ad's folder with the time and the ad's number, so sorted is the order they were seen
     clips = sorted(glob.glob(os.path.join(session, "*", "ad.mp4")))
-    first = cv2.imread(os.path.join(session, rows[0]["frame_path"]))
+    # Every stored frame is read before anything is written, so a frame that cannot be read stops the
+    # build here and not with half a recording on disk
+    stills = [cv2.imread(os.path.join(session, row["frame_path"])) for row in rows]
+    for row, still in zip(rows, stills):
+        if still is None:
+            raise ValueError(f"The stored frame {row['frame_path']} cannot be read as a picture.")
     os.makedirs(target, exist_ok=True)
-    writer = Writer(os.path.join(target, "recording.mkv"), even(HEIGHT * first.shape[1] / first.shape[0]), HEIGHT)
+    made = os.path.join(target, "recording.mkv")
+    writer = Writer(made + ".part.mkv", even(HEIGHT * stills[0].shape[1] / stills[0].shape[0]), HEIGHT)
     ads = clips_used = 0
-    for row in rows:
-        if row.get("is_ad"):
-            ads += 1
-            if clips:
-                add_clip(writer, clips.pop(0), clip_seconds)
-                clips_used += 1
-                continue
-        add_still(writer, cv2.imread(os.path.join(session, row["frame_path"])), still_seconds)
-    seconds = writer.seconds()
-    writer.close()
+    try:
+        for row, still in zip(rows, stills):
+            if row.get("is_ad"):
+                ads += 1
+                # A clip that gives no picture is passed over, and the ad falls back to its stored frame
+                if clips and add_clip(writer, clips.pop(0), clip_seconds):
+                    clips_used += 1
+                    continue
+            add_still(writer, still, still_seconds)
+        seconds = writer.seconds()
+        writer.close()
+    except BaseException:
+        # Nothing half-made is left behind under any name
+        try:
+            writer.container.close()
+        finally:
+            os.remove(made + ".part.mkv")
+        raise
+    os.replace(made + ".part.mkv", made)
     ended = now or datetime.datetime.now().astimezone()
     started = ended - datetime.timedelta(seconds=seconds)
     record = {
@@ -160,3 +183,5 @@ if __name__ == '__main__':
     print(f"Made a {made['seconds']} second recording of {made['videos']} videos, {made['ads']} of them ads ({made['clips_used']} from clips), in {made['folder']}")
     print("To rate it, from the src folder:")
     print(f"  python -m tiktok_scraper.Rater.server --output {os.path.relpath(out, SRC)} --port 8798")
+    if made["ads"] > made["clips_used"]:
+        print(f"{made['ads'] - made['clips_used']} of the ads had no clip left on this computer and are shown as their stored frame.")

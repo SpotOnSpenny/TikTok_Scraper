@@ -3,7 +3,6 @@ import argparse
 import datetime
 import json
 import os
-import re
 import subprocess
 import urllib.request
 import threading
@@ -21,7 +20,7 @@ from tiktok_scraper.Core.processing import process_ad, finish_processing
 from tiktok_scraper.Core.logger import start_logging
 from tiktok_scraper.Core import collector, recorder, runlog
 from tiktok_scraper.Core.collector import find_ad, capture_ad, process_ads
-from tiktok_scraper.Core.impression import ImpressionLog
+from tiktok_scraper.Core.impression import ImpressionLog, clean_label
 from tiktok_scraper.Core.phone import choose_phone
 
 #######################################################################################
@@ -29,9 +28,9 @@ from tiktok_scraper.Core.phone import choose_phone
 #######################################################################################
 
 def clean_location(text):
-    # "Red Deer" -> "red-deer": lower case, hyphens for anything that is not a letter or number,
-    # since the location goes into folder and file names where underscores separate the parts
-    return re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    # "Red Deer" -> "red-deer": the location goes into folder and file names, and is cleaned by the
+    # one rule for everything typed that does (see clean_label)
+    return clean_label(text)
 
 def public_network():
     # Where the internet sees this connection: {"ip", "city", "region", "country", "org", ...} or None
@@ -58,6 +57,35 @@ BAD_SETTINGS = 2
 # is killed and never stops it
 RECORDING_MARGIN_SECONDS = 300
 
+def note_recording_problem(session_recorder, output_dir, session_id, noted):
+    # Looked at between videos and at the end of the session. A recording that has stopped for good goes
+    # in the run log, once; the session carries on, since what the collector logs is still good. noted is
+    # whether that has been done already, and what is returned is whether it has been done now.
+    if noted or session_recorder.problem is None:
+        return noted
+    print("The session recording has stopped and will not start again. What the collector logs is not affected.")
+    try:
+        runlog.record(output_dir, "recording_stopped", session_id=session_id, problem=session_recorder.problem, parts=len(session_recorder.parts))
+    except Exception as e:
+        print(e)
+    return True
+
+def stop_recording(session_recorder, last_known):
+    # Stops the session recording and returns the record of it for session.json. If stopping fails, what
+    # is known of the recording is returned with that fault written in, so that the record does not read
+    # as if all went well. last_known is the record as it stood when the session started.
+    try:
+        return session_recorder.stop()
+    except Exception as e:
+        print(e)
+        try:
+            known = session_recorder.as_record()
+        except Exception:
+            known = dict(last_known or {})
+        fault = f"the recording could not be stopped ({type(e).__name__}: {e})"
+        known["problem"] = f"{known['problem']}; {fault}" if known.get("problem") else fault
+        return known
+
 def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, serial=None, end_time=None, unattended=False, record=False, account=None):
     # interface is "web" (browser), "mobile" (BlueStacks window) or "phone" (Android phone over adb).
     # hours, city and demographic are asked for at the keyboard when they are not given. end_time (a
@@ -70,7 +98,11 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
         print("Interface must be web, mobile or phone.")
         quit(BAD_SETTINGS)
     app_interface = interface in ["mobile", "phone"]
-    account = clean_location(account or "") or None
+    if account is not None:
+        account = clean_label(account)
+        if account == "":
+            print("The account label must contain letters or numbers.")
+            quit(BAD_SETTINGS)
     if record and interface != "phone":
         print("Only the phone interface can record the whole session.")
         quit(BAD_SETTINGS)
@@ -296,11 +328,10 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
                 "uploads": collector.uploads_enabled(),
                 "dwell_seconds": collector.DWELL_SECONDS,
                 "unattended": unattended,
-                "recording": session_recorder.record() if session_recorder is not None else None,
+                "recording": session_recorder.as_record() if session_recorder is not None else None,
                 "device": device_details
             }
-            with open(os.path.join(session_dir, "session.json"), "w", encoding="utf-8") as file:
-                json.dump(session_record, file, indent=1)
+            recorder.write_json_safely(os.path.join(session_dir, "session.json"), session_record)
             impression_log = ImpressionLog(session_dir, session_id, {"demographic": demographic, "location": vpn, "account_label": account})
         except Exception as e:
             # Anything that goes wrong before the session has begun is written down, and the phone is
@@ -354,8 +385,13 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
 
     # Recursively scroll TikTok looking for ads until the designated time is up
     end_reason = "error: the program stopped without saying why"
+    # The record of the recording once it has been stopped, and whether a recording that died has gone in the run log
+    recording_ended = None
+    recording_problem_noted = False
     try:
         while datetime.datetime.now() < end_time:
+            if session_recorder is not None:
+                recording_problem_noted = note_recording_problem(session_recorder, output_dir, session_id, recording_problem_noted)
             if app_interface and error_event.is_set():
                 # The uploader has stopped. Ending here lets the session be started again with a working one,
                 # in place of hours of recordings piling up on this computer
@@ -374,6 +410,9 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
         # Close the last row now, so its end time is the moment of stopping and not when the other threads finish
         if impression_log is not None:
             impression_log.close("session_end")
+        # The recording ends with the session, not after the uploads still waiting have finished
+        if session_recorder is not None:
+            recording_ended = stop_recording(session_recorder, session_record.get("recording"))
         keystroke_event.set()
         processing_thread.join()
         logging_thread.join()
@@ -382,6 +421,10 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
         end_reason = f"error: {type(e).__name__}: {e}"
         print(e)
         print("An error occurred while scraping TikTok. Exiting...")
+        if impression_log is not None:
+            impression_log.close("session_end")
+        if session_recorder is not None:
+            recording_ended = stop_recording(session_recorder, session_record.get("recording"))
         error_event.set()
         logging_thread.join()
         processing_thread.join()
@@ -399,16 +442,20 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
                 "ads": monitoring_data["ads_found"]
             }
             if session_recorder is not None:
-                # Stopped before the phone is closed, and its record (files, start and end times) kept with the session's
-                try:
-                    ending["recording"] = session_recorder.stop()
-                except Exception as e:
-                    print(e)
+                # Stopped before the phone is closed (if it has not been already), and its record (files,
+                # start and end times) kept with the session's
+                if recording_ended is None:
+                    recording_ended = stop_recording(session_recorder, session_record.get("recording"))
+                ending["recording"] = recording_ended
+                # A recording that died since it was last looked at still gets its line in the run log
+                note_recording_problem(session_recorder, output_dir, session_id, recording_problem_noted)
             try:
-                runlog.record(output_dir, "session_end", session_id=session_id, reason=end_reason, videos=ending["videos"], ads=ending["ads"])
+                # The run log says how the recording went too. Both are empty for a session that was not recorded.
+                runlog.record(output_dir, "session_end", session_id=session_id, reason=end_reason, videos=ending["videos"], ads=ending["ads"],
+                              recording_problem=recording_ended.get("problem") if recording_ended else None,
+                              recording_parts=len(recording_ended.get("parts") or []) if recording_ended else None)
                 session_record.update(ending)
-                with open(os.path.join(session_dir, "session.json"), "w", encoding="utf-8") as file:
-                    json.dump(session_record, file, indent=1)
+                recorder.write_json_safely(os.path.join(session_dir, "session.json"), session_record)
             except Exception as e:
                 print(e)
             try:

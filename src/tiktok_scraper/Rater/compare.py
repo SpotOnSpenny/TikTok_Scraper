@@ -5,6 +5,9 @@ import math
 import os
 import re
 
+# Internal Dependency Imports
+from tiktok_scraper.Core.impression import BADGE_LABELS, SPONSORED_FLAGS, clean_label
+
 #######################################################################################
 #                                        Notes:                                       #
 #######################################################################################
@@ -20,7 +23,13 @@ import re
 #   - a rated ad was caught if any video that is it was logged as an ad;
 #   - a video logged as an ad that is no rated ad is a false flag.
 #
-# Only the part of the recording the rater actually watched is compared.
+# Only the part of the recording the rater actually watched is compared: a rated ad counts
+# when it starts inside what was watched, and a logged video counts when its middle is
+# inside what was watched or it is one of those ads.
+#
+# The page has no accounts. A rater is whoever the "Rating as" box says, taken on trust,
+# so the rules about not seeing answers early guard against being swayed by accident, not
+# against someone set on looking.
 
 RECORD_FILE = "recording.json"
 # The detector's logs a rating can be compared with: the collector's own, written while the session ran,
@@ -28,11 +37,36 @@ RECORD_FILE = "recording.json"
 LOG_FILES = {"collector": "impressions.jsonl", "recording": "impressions_from_recording.jsonl"}
 # A video in the log and a rated ad are the same thing when they overlap by this share of the shorter one
 OVERLAP_SHARE = 0.5
+# What a rater can say marked an ad as an ad, as (the name that is stored, the name the page shows). The
+# stored names of the detector's own labels are spelled as the detector spells them, so the two can be
+# set side by side.
+RATER_LABELS = ([(badge, badge + " badge") for badge in BADGE_LABELS] + [(flag, flag) for flag in SPONSORED_FLAGS]
+                + [(name, name) for name in ["Paid partnership", "No label", "Other"]])
+
+
+class Conflict(ValueError):
+    # The rating on disk is not the one the page started from
+    pass
+
+
+class Damaged(ValueError):
+    # A file already in the recording's folder cannot be read. Kept apart from a mistake in what a rater sent,
+    # so that the rater is not told their rating was wrong when the fault is in a file on this computer.
+    pass
+
+
+def problem_in_words(error):
+    # What went wrong with a recording's files, for a person to read
+    return str(error) if isinstance(error, Damaged) else f"{type(error).__name__}: {error}"
 
 
 def parse_time(text):
-    # "2026-12-01T10:27:30.681-07:00" -> a datetime that knows its time zone
-    return datetime.datetime.fromisoformat(text)
+    # "2026-12-01T10:27:30.681-07:00" -> a datetime that knows its time zone. Times from different time zones
+    # compare correctly; a time that does not say its zone cannot be compared with one that does, so it is refused.
+    moment = datetime.datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        raise ValueError(f"The time {text!r} does not say which time zone it is in.")
+    return moment
 
 
 def time_text(moment):
@@ -41,7 +75,21 @@ def time_text(moment):
 
 def clean_rater(name):
     # A rater's name as it goes into a file name: lower case letters, numbers and hyphens
-    return re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+    return clean_label(name)
+
+
+def stored_label(text, strict=True):
+    # What a rater said marked an ad, as its stored name: "ad badge" -> "Ad". None for nothing said.
+    # A name that is not one of RATER_LABELS raises ValueError, or is kept as it is when not strict.
+    text = (text or "").strip()
+    if not text:
+        return None
+    known = {name.lower(): stored for stored, shown in RATER_LABELS for name in (stored, shown)}
+    if text.lower() in known:
+        return known[text.lower()]
+    if strict:
+        raise ValueError(f"{text[:80]!r} is not one of the labels an ad can be marked with.")
+    return text[:80]
 
 
 def ratings_path(folder, rater):
@@ -51,11 +99,15 @@ def ratings_path(folder, rater):
 def load_parts(folder):
     # The recording's video files with the time each started, oldest first. Files that never recorded are left out.
     with open(os.path.join(folder, RECORD_FILE), encoding="utf-8") as file:
-        record = json.load(file)
+        try:
+            record = json.load(file)
+        except ValueError:
+            raise Damaged(f"{RECORD_FILE} cannot be read. It may have been cut off while it was being written.")
     parts = []
     for part in record.get("parts", []):
         if part.get("started_at") and os.path.exists(os.path.join(folder, part["file"])):
-            parts.append({"file": part["file"], "started_at": part["started_at"], "ended_at": part.get("ended_at")})
+            # start_time_from says how the start time is known: "launch" is a guess (see recorder.py)
+            parts.append({"file": part["file"], "started_at": part["started_at"], "ended_at": part.get("ended_at"), "start_time_from": part.get("start_time_from")})
     return parts
 
 
@@ -78,8 +130,15 @@ def load_impressions(folder, log=None):
     log = choose_log(folder, log)
     if log is None:
         return None
+    rows = []
     with open(os.path.join(folder, LOG_FILES[log]), encoding="utf-8") as file:
-        return [json.loads(line) for line in file if line.strip()]
+        for number, line in enumerate(file, start=1):
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    raise Damaged(f"Line {number} of {LOG_FILES[log]} cannot be read. The log may have been cut off while it was being written.")
+    return rows
 
 
 def empty_ratings(rater):
@@ -91,76 +150,113 @@ def load_ratings(folder, rater):
     if not os.path.exists(path):
         return empty_ratings(rater)
     with open(path, encoding="utf-8") as file:
-        return json.load(file)
+        try:
+            ratings = json.load(file)
+        except ValueError:
+            raise Damaged(f"{os.path.basename(path)} cannot be read.")
+    for ad in ratings.get("ads", []):
+        # Ratings saved before the labels were given the detector's spelling
+        ad["label"] = stored_label(ad.get("label"), strict=False)
+    return ratings
 
 
 def list_raters(folder):
-    # Everyone who has rated this recording: [{"rater", "finished", "ads", "saved_at"}]
+    # Everyone who has rated this recording: [{"rater", "finished", "saved_at"}]. How many ads each found
+    # is left out on purpose: the list is shown to people who have yet to rate the recording.
     raters = []
     for name in sorted(os.listdir(folder)):
         match = re.fullmatch(r"ratings_([a-z0-9-]+)\.json", name)
         if match:
-            with open(os.path.join(folder, name), encoding="utf-8") as file:
-                ratings = json.load(file)
-            raters.append({"rater": match.group(1), "finished": bool(ratings.get("finished")), "ads": len(ratings.get("ads", [])), "saved_at": ratings.get("saved_at")})
+            ratings = load_ratings(folder, match.group(1))
+            raters.append({"rater": match.group(1), "finished": bool(ratings.get("finished")), "saved_at": ratings.get("saved_at")})
     return raters
 
 
 def what_was_rated(ratings):
-    # The part of a rating that the comparison rests on, for telling whether it changed
+    # The part of a rating that the figures rest on, for telling whether it changed: the ads and how far
+    # was watched. Notes are left out, and so is reopening by itself, which changes nothing that is counted.
     ads = [(ad["part"], ad["start_s"], ad["end_s"], ad.get("label"), bool(ad.get("unsure"))) for ad in ratings.get("ads", [])]
-    return sorted(ads, key=lambda ad: (ad[0], ad[1])), bool(ratings.get("finished"))
+    watched = [(part, details.get("rated_until_s") or 0) for part, details in ratings.get("parts", {}).items() if details.get("rated_until_s")]
+    return sorted(ads, key=lambda ad: (ad[0], ad[1], ad[2] is None, ad[2] or 0)), sorted(watched)
 
 
-def save_ratings(folder, rater, submitted, now=None):
-    # Checks what the rating page sent, adds clock times to each ad, and writes it. Returns what was written.
-    # Raises ValueError when something in it is wrong.
-    rater = clean_rater(rater)
-    if not rater:
-        raise ValueError("The rater needs a name.")
-    parts = {part["file"]: part for part in load_parts(folder)}
+def number_from(value, what):
+    # A number from the page, or ValueError saying what was not one
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{what} is not a number.")
+    return float(value)
+
+
+def read_submission(submitted, parts):
+    # Checks what the rating page sent. Returns (ads, watched, finished) as they will be stored, the ads
+    # without their clock times. Raises ValueError, in words a rater can act on, when something is wrong.
+    if not isinstance(submitted, dict) or not isinstance(submitted.get("ads") or [], list) or not isinstance(submitted.get("parts") or {}, dict):
+        raise ValueError("The rating sent could not be read.")
     order = list(parts)
-    previous = load_ratings(folder, rater)
     ads = []
-    for ad in submitted.get("ads", []):
-        part = ad.get("part")
-        if part not in parts:
-            raise ValueError(f"There is no video file called {part!r} in this recording.")
-        start = float(ad["start_s"])
-        end = None if ad.get("end_s") is None else float(ad["end_s"])
+    for ad in submitted.get("ads") or []:
+        if not isinstance(ad, dict):
+            raise ValueError("The rating sent could not be read.")
+        if ad.get("part") not in parts:
+            raise ValueError(f"There is no video file called {ad.get('part')!r} in this recording.")
+        start = number_from(ad.get("start_s"), "An ad's start")
+        end = None if ad.get("end_s") is None else number_from(ad["end_s"], "An ad's end")
+        # Compared as they are stored, so that a start and an end on the same frame cannot round to the same time
+        start, end = round(start, 3), None if end is None else round(end, 3)
         if start < 0 or (end is not None and end <= start):
             raise ValueError("An ad must end after it starts.")
-        began = parse_time(parts[part]["started_at"])
-        ads.append({
-            "part": part,
-            "start_s": round(start, 3),
-            "end_s": None if end is None else round(end, 3),
-            "start_at": time_text(began + datetime.timedelta(seconds=start)),
-            "end_at": None if end is None else time_text(began + datetime.timedelta(seconds=end)),
-            "label": (ad.get("label") or "").strip()[:80] or None,
-            "unsure": bool(ad.get("unsure")),
-            "note": (ad.get("note") or "").strip()[:500]
-        })
+        ads.append({"part": ad["part"], "start_s": start, "end_s": end, "label": stored_label(ad.get("label") if isinstance(ad.get("label"), str) else None),
+                    "unsure": bool(ad.get("unsure")), "note": (ad.get("note") if isinstance(ad.get("note"), str) else "").strip()[:500]})
     ads.sort(key=lambda ad: (order.index(ad["part"]), ad["start_s"]))
     finished = bool(submitted.get("finished"))
     if finished and any(ad["end_s"] is None for ad in ads):
         raise ValueError("An ad has a start but no end. Mark where it ends, or delete it, before finishing.")
-    rated = {}
+    watched = {}
     for part, details in (submitted.get("parts") or {}).items():
-        if part in parts:
-            rated[part] = {"rated_until_s": round(max(0.0, float(details.get("rated_until_s") or 0)), 3)}
+        if part in parts and isinstance(details, dict):
+            watched[part] = {"rated_until_s": round(max(0.0, number_from(details.get("rated_until_s") or 0, "How far was watched")), 3)}
+    return ads, watched, finished
+
+
+def save_ratings(folder, rater, submitted, now=None):
+    # Checks what the rating page sent, adds clock times to each ad, and writes it. Returns what was written.
+    # Raises ValueError when something in it is wrong, and Conflict (a ValueError) when the rating on disk is
+    # not the one the page started from. Anything else that goes wrong is this program's fault, not the page's.
+    rater = clean_rater(rater)
+    if not rater:
+        raise ValueError("The rater needs a name.")
+    parts = {part["file"]: part for part in load_parts(folder)}
+    previous = load_ratings(folder, rater)
+    ads, watched, finished = read_submission(submitted, parts)
+    # The page says which saved rating it started from. If that is no longer the one on disk, another tab
+    # (or another person using the same name) has saved since, and writing would throw their work away.
+    if "based_on" in submitted and submitted["based_on"] != previous.get("saved_at"):
+        raise Conflict("This rating was changed somewhere else after this page loaded it: in another tab, or by someone using the same name. "
+                       "What is on this page has NOT been saved. Reload the page to see the saved rating.")
+    for ad in ads:
+        began = parse_time(parts[ad["part"]]["started_at"])
+        # Clock times, for anyone reading the file. The comparison works them out afresh from the recording's record.
+        ad["start_at"] = time_text(began + datetime.timedelta(seconds=ad["start_s"]))
+        ad["end_at"] = None if ad["end_s"] is None else time_text(began + datetime.timedelta(seconds=ad["end_s"]))
     ratings = {
         "rater": rater,
         "finished": finished,
         "saved_at": time_text(now or datetime.datetime.now().astimezone()),
         "compared_at": previous.get("compared_at"),
         "edited_after_comparison": bool(previous.get("edited_after_comparison")),
-        "parts": rated,
+        "parts": watched,
         "ads": ads
     }
+    changed = what_was_rated(previous) != what_was_rated(ratings)
+    # A finished rating stays as it is until it is reopened. Playing a finished rating's video must not
+    # stretch what counts as watched, since no ad can be marked in a rating that is finished.
+    if previous.get("finished") and finished:
+        if changed:
+            raise ValueError("This rating is finished. Reopen it before changing it.")
+        return previous
     # A rating that is changed after its rater has seen the detector's answers is no longer independent
     # of them. That is allowed (a slip of the finger can be put right) but it is written down.
-    if previous.get("compared_at") and what_was_rated(previous) != what_was_rated(ratings):
+    if previous.get("compared_at") and changed:
         ratings["edited_after_comparison"] = True
     write_ratings(folder, rater, ratings)
     return ratings
@@ -218,29 +314,43 @@ def watched_stretches(ratings, parts):
     return watched
 
 
+def counted_ads(ratings):
+    # The ads of a rating that are counted, as [(its number in the rating, the ad)]: those with an end that
+    # start inside what the rater watched. An ad marked further on, by jumping ahead, is left out.
+    counted = []
+    for number, ad in enumerate(ratings.get("ads", []), start=1):
+        if ad.get("end_s") is not None and ad["start_s"] < ((ratings.get("parts", {}).get(ad["part"]) or {}).get("rated_until_s") or 0):
+            counted.append((number, ad))
+    return counted
+
+
+def place_in_recording(moment, parts):
+    # A clock time as a place in the recording: (video file, seconds in), or (None, None) before it began
+    place = (None, None)
+    for part in parts:
+        start = parse_time(part["started_at"])
+        if start <= moment:
+            place = (part["file"], round((moment - start).total_seconds(), 1))
+    return place
+
+
 def match(ratings, impressions, parts):
     # Lines a rating up with a log. ratings: a rating as saved; impressions: the log's rows; parts: load_parts().
     # Returns (ads, videos, watched): the rated ads, each with the logged videos that are it; every logged
-    # video the rater watched, with the number of the rated ad it is (or None); and what the rater watched.
+    # video that is compared, with the number of the rated ad it is (or None); and what the rater watched.
     watched = watched_stretches(ratings, parts)
-
-    def position(moment):
-        # A clock time as a place in the recording: (video file, seconds in), or (None, None) outside it
-        for part, start, end in watched:
-            if start <= moment <= end:
-                return part, round((moment - start).total_seconds(), 1)
-        return None, None
+    starts = {part["file"]: parse_time(part["started_at"]) for part in parts}
 
     ads = []
-    for number, ad in enumerate(ratings.get("ads", []), start=1):
-        if ad.get("end_s") is None:
+    for number, ad in counted_ads(ratings):
+        if ad["part"] not in starts:
             continue
-        # An ad marked beyond what the rater watched (by jumping ahead) is left out, as the videos there are
-        if ad["start_s"] >= (ratings.get("parts", {}).get(ad["part"]) or {}).get("rated_until_s", 0):
-            continue
+        # Clock times are worked out here from the recording's record, not taken from the rating file, so
+        # that the ads and what was watched always sit on the same clock
+        began = starts[ad["part"]]
         ads.append({
             "number": number, "part": ad["part"], "start_s": ad["start_s"], "end_s": ad["end_s"],
-            "start": parse_time(ad["start_at"]), "end": parse_time(ad["end_at"]),
+            "start": began + datetime.timedelta(seconds=ad["start_s"]), "end": began + datetime.timedelta(seconds=ad["end_s"]),
             "label": ad.get("label"), "unsure": bool(ad.get("unsure")), "note": ad.get("note") or "", "videos": []
         })
 
@@ -251,43 +361,44 @@ def match(ratings, impressions, parts):
             continue
         start, end = times
         middle = start + (end - start) / 2
-        # Only videos the rater watched are compared
-        if not any(watched_start <= middle <= watched_end for _, watched_start, watched_end in watched):
+        rated_ad, best = None, 0.0
+        for ad in ads:
+            shared = overlap_seconds(start, end, ad["start"], ad["end"])
+            shorter = min((end - start).total_seconds(), (ad["end"] - ad["start"]).total_seconds())
+            # With two ads over one video, the one that shares more of it is the one the video is
+            if shared > 0 and shared >= OVERLAP_SHARE * shorter and shared > best:
+                rated_ad, best = ad, shared
+        # Only videos the rater watched are compared. A video that is one of the counted ads is compared even
+        # when the watching stopped part-way through it: the ad counts, so the video that is it must too, or a
+        # detector that was right would be marked as having missed it.
+        if rated_ad is None and not any(watched_start <= middle <= watched_end for _, watched_start, watched_end in watched):
             continue
         # Where the video begins in the recording (its middle, if it began before the recording did)
-        part, seconds_in = position(start)
+        part, seconds_in = place_in_recording(start, parts)
         if part is None:
-            part, seconds_in = position(middle)
+            part, seconds_in = place_in_recording(middle, parts)
         video = {
             "row": row_number, "index": row.get("index"), "part": part, "at_s": seconds_in,
             "seconds": round((end - start).total_seconds(), 1), "flagged": bool(row.get("is_ad")),
             "account": row.get("account"), "caption": row.get("caption"), "matched_label": row.get("matched_label"),
             "matched_text": row.get("matched_text"), "match_score": row.get("match_score"), "frame_path": row.get("frame_path"),
-            "rated_ad": None
+            "rated_ad": None if rated_ad is None else rated_ad["number"]
         }
-        best = 0.0
-        for ad in ads:
-            shared = overlap_seconds(start, end, ad["start"], ad["end"])
-            shorter = min((end - start).total_seconds(), (ad["end"] - ad["start"]).total_seconds())
-            if shared > 0 and shared >= OVERLAP_SHARE * shorter and shared > best:
-                best = shared
-                video["rated_ad"] = ad["number"]
-        if video["rated_ad"] is not None:
-            next(ad for ad in ads if ad["number"] == video["rated_ad"])["videos"].append(video)
+        if rated_ad is not None:
+            rated_ad["videos"].append(video)
         videos.append(video)
     return ads, videos, watched
 
 
-def compare(ratings, impressions, parts):
-    # ratings: a finished rating as saved; impressions: the log's rows; parts: load_parts().
-    # Returns the counts, shares and the lists of misses and false flags.
-    ads, videos, watched = match(ratings, impressions, parts)
+def figures(ratings, ads, videos, watched, parts):
+    # The counts, shares and the lists of misses and false flags, from what match() returned
 
     def summary_of(ad):
         return {key: ad[key] for key in ["number", "part", "start_s", "end_s", "label", "unsure", "note"]} | {
             "videos": [{key: video[key] for key in ["index", "at_s", "seconds", "flagged", "account", "caption", "matched_text", "match_score", "frame_path"]} for video in ad["videos"]]
         }
 
+    # A rated ad is caught when any of the videos that are it was flagged
     caught = [ad for ad in ads if any(video["flagged"] for video in ad["videos"])]
     missed = [ad for ad in ads if ad not in caught]
     sure = [ad for ad in ads if not ad["unsure"]]
@@ -296,6 +407,7 @@ def compare(ratings, impressions, parts):
     right_flags = [video for video in flagged if video["rated_ad"] is not None]
     false_flags = [video for video in flagged if video["rated_ad"] is None]
     ordinary = [video for video in videos if video["rated_ad"] is None]
+    watched_files = {file for file, _, _ in watched}
     return {
         "rater": ratings.get("rater"),
         "edited_after_comparison": bool(ratings.get("edited_after_comparison")),
@@ -321,29 +433,46 @@ def compare(ratings, impressions, parts):
         # Rated ads that no logged video lines up with: the log has a gap there, or the times do not match
         "rated_ads_with_no_video": len([ad for ad in ads if not ad["videos"]]),
         # Ads marked beyond what the rater watched, which are not compared
-        "rated_ads_not_watched": len([ad for ad in ratings.get("ads", []) if ad.get("end_s") is not None]) - len(ads),
+        "rated_ads_not_watched": len([ad for ad in ratings.get("ads", []) if ad.get("end_s") is not None]) - len(counted_ads(ratings)),
+        # Watched video files whose start time is a guess (the recorder never said when it began), so the
+        # rating and the log may not line up there and real ads can look missed
+        "start_time_guessed": [part["file"] for part in parts if part.get("start_time_from") == "launch" and part["file"] in watched_files],
         "missed_ads": [summary_of(ad) for ad in missed],
         "caught_ads": [summary_of(ad) for ad in caught],
         "false_flag_videos": [{key: video[key] for key in ["index", "part", "at_s", "seconds", "account", "caption", "matched_label", "matched_text", "match_score", "frame_path"]} for video in false_flags]
     }
 
 
-def compare_folder(folder, rater, mark_compared=True, now=None, log=None):
+def compare(ratings, impressions, parts):
+    # ratings: a finished rating as saved; impressions: the log's rows; parts: load_parts().
+    return figures(ratings, *match(ratings, impressions, parts), parts)
+
+
+def mark_seen_now(folder, rater, now=None):
+    # Writes into a rating that its rater has now seen the detector's answers, the first time they do
+    ratings = load_ratings(folder, rater)
+    if not ratings.get("compared_at"):
+        ratings["compared_at"] = time_text(now or datetime.datetime.now().astimezone())
+        write_ratings(folder, rater, ratings)
+
+
+def compare_folder(folder, rater, mark_seen=False, now=None, log=None):
     # Compares one rater's finished rating of a recording with one of the detector's logs in the same
     # folder (see choose_log). Raises ValueError with a plain message when there is nothing to compare yet.
+    # mark_seen: write down that the rater has seen the answers. Only the page does: printing a comparison
+    # in the terminal is the researcher looking, not the rater.
     ratings = load_ratings(folder, rater)
     if not ratings.get("finished"):
         raise ValueError("This rating is not finished yet. The detector's answers are only shown once it is, so that they cannot sway the rating.")
     chosen = choose_log(folder, log)
     if chosen is None:
         raise ValueError("This recording has no detector log to compare with yet. Run the detector over the recording first.")
-    impressions = load_impressions(folder, chosen)
-    if mark_compared and not ratings.get("compared_at"):
-        ratings["compared_at"] = time_text(now or datetime.datetime.now().astimezone())
-        write_ratings(folder, rater, ratings)
-    result = compare(ratings, impressions, load_parts(folder))
+    result = compare(ratings, load_impressions(folder, chosen), load_parts(folder))
     result["log"] = chosen
     result["logs_present"] = logs_present(folder)
+    # Written down only once there are figures to show, so that a comparison that failed is not counted as seen
+    if mark_seen:
+        mark_seen_now(folder, rater, now)
     return result
 
 
@@ -377,6 +506,8 @@ def report(result):
         lines.append(f"  Leaving out the unsure ads, {percent(result['sensitivity_sure_only'])} of ads were caught")
     if result["rated_ads_not_watched"]:
         lines.append(f"  {result['rated_ads_not_watched']} ad(s) marked beyond what the rater watched were left out")
+    if result["start_time_guessed"]:
+        lines.append(f"  NOTE: the start time of {', '.join(result['start_time_guessed'])} is a guess, so the rating and the log may not line up there.")
     if result["edited_after_comparison"]:
         lines.append("  NOTE: this rating was changed after its rater had seen the detector's answers.")
     if result["missed_ads"]:

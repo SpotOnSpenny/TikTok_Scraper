@@ -13,7 +13,7 @@ from fuzzywuzzy import fuzz
 # Internal Dependency Imports
 from conftest import load_results, fixture_names, FIXTURE_DIR
 from tiktok_scraper.Core.impression import (
-    SPONSORED_FLAGS, match_label, screen_text, same_video, read_region, ImpressionLog
+    SPONSORED_FLAGS, COLLECTOR_STORE, clean_label, match_label, screen_text, same_video, read_region, ImpressionLog
 )
 
 
@@ -426,3 +426,22 @@ def test_rows_load_with_pandas(tmp_path):
     assert list(frame["is_ad"]) == [False, True, False, False]
     assert list(frame["advance_confirmed"]) == [True, True, False, True]
     assert list(frame["frame_path"]) == [f"frames/{n:06d}.jpg" for n in range(1, 5)]
+
+
+@pytest.mark.parametrize("typed, stored", [("Red Deer", "red-deer"), ("A_01", "a-01"), ("  sf ", "sf"), ("J.D.", "j-d"), ("??", ""), (None, ""), ("--a--b--", "a-b")])
+def test_names_people_type_are_tidied_one_way(typed, stored):
+    assert clean_label(typed) == stored
+
+
+def test_a_second_log_cannot_share_the_collectors_file_or_frames(tmp_path):
+    # A log of its own, beside the collector's, writes to its own file and numbers its own frames
+    second = ImpressionLog(str(tmp_path), "session", store=("impressions_from_recording.jsonl", "frames_from_recording"))
+    assert second.path == str(tmp_path / "impressions_from_recording.jsonl")
+    assert second.next_frame_path() == str(tmp_path / "frames_from_recording" / "000001.jpg")
+    assert not os.path.exists(tmp_path / "frames")
+    # Sharing either one would overwrite the collector's rows or its frames, so it is refused before anything is made
+    for store in (("impressions.jsonl", "frames_from_recording"), ("impressions_from_recording.jsonl", "frames")):
+        with pytest.raises(ValueError, match="its own file name and its own frames folder"):
+            ImpressionLog(str(tmp_path / "refused"), "session", store=store)
+    assert not os.path.exists(tmp_path / "refused")
+    assert ImpressionLog(str(tmp_path), "session").path == str(tmp_path / COLLECTOR_STORE[0])

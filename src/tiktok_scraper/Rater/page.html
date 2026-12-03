@@ -212,13 +212,13 @@
 // statistics over all of them. Nothing is loaded from the internet. The detector's answers are only asked for
 // in the comparison and the statistics, and the server only gives them for recordings this rater has finished.
 
-const LABELS = ["", "Ad badge", "Sponsored", "Paid promotion", "Promoted music", "Paid partnership", "No label", "Other"];
 const SPEEDS = [0.5, 1, 1.5, 2, 3];
 const FRAME = 1 / 30;
 const main = document.getElementById("main");
 const raterBox = document.getElementById("rater");
 document.getElementById("skip").addEventListener("click", (event) => { event.preventDefault(); main.focus(); });
 let leaveView = null;   // what the current view needs done before another replaces it
+let navigation = 0;     // goes up each time a view is asked for, so one that is slow to load can tell it has been replaced
 
 function el(tag, attrs, ...children) {
   // Builds an element. Text is always set as text, never as HTML.
@@ -251,6 +251,8 @@ function percent(value) { return value === null || value === undefined ? "n/a" :
 function range(pair) { return pair ? "95% range " + (100 * pair[0]).toFixed(1) + " to " + (100 * pair[1]).toFixed(1) : ""; }
 function when(text) { return text ? new Date(text).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""; }
 
+// The same rule as clean_label in Core/impression.py, which the server uses: the two must be kept the same,
+// or the list stops recognising which rating is yours.
 function rater() { return raterBox.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""); }
 try { raterBox.value = localStorage.getItem("rater") || ""; } catch (error) { /* private window: the name is typed each time */ }
 // The name can also be given in the address, as http://127.0.0.1:8765/?rater=sf
@@ -263,11 +265,14 @@ raterBox.addEventListener("change", () => {
 async function api(path, options) {
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({ error: "The rater program gave an answer that could not be read." }));
-  if (!response.ok) throw new Error(data.error || "Something went wrong (" + response.status + ").");
+  if (!response.ok) throw Object.assign(new Error(data.error || "Something went wrong (" + response.status + ")."), { status: response.status });
   return data;
 }
-function query(folder, extra) {
-  return "?" + new URLSearchParams(Object.assign({ folder: folder, rater: rater() }, extra || {})).toString();
+function query(folder, who, extra) {
+  // who: the rater the view was opened as. A view asks for it once, when it opens, and uses it for everything
+  // it sends: the "Rating as" box can change while a view is open, and a rating must never be saved under
+  // whatever name happens to be in the box at that moment.
+  return "?" + new URLSearchParams(Object.assign({ folder: folder, rater: who }, extra || {})).toString();
 }
 function show(...nodes) { fill(main, nodes); }
 function problem(error) { show(el("p", { class: "message warn", role: "alert" }, error.message || String(error))); }
@@ -280,7 +285,11 @@ function plural(count, word) { return count + " " + word + (count === 1 ? "" : "
 
 async function route() {
   if (leaveView) { leaveView(); leaveView = null; }
-  const [, view, id] = (location.hash || "#/").split("/");
+  // A view checks this after each wait for the server, and gives up if another view has been asked for since
+  const mine = ++navigation;
+  const current = () => mine === navigation;
+  // #/rate/<recording>, #/compare/<recording>/<which log>, #/statistics/<which log>
+  const [, view, id, extra] = (location.hash || "#/").split("/");
   const folder = id ? decodeURIComponent(id) : null;
   // Which of the two places in the header this is, and the name on the browser tab
   const names = { rate: "Rating", compare: "Comparison", statistics: "Statistics" };
@@ -290,11 +299,11 @@ async function route() {
   }
   document.title = (names[view] ? names[view] + " · " : "") + "Ad rater";
   try {
-    if (view === "rate" && folder) await rateView(folder);
-    else if (view === "compare" && folder) await compareView(folder);
-    else if (view === "statistics") await statisticsView();
-    else await listView();
-  } catch (error) { problem(error); }
+    if (view === "rate" && folder) await rateView(folder, current);
+    else if (view === "compare" && folder) await compareView(folder, extra || null, current);
+    else if (view === "statistics") await statisticsView(id || null, current);
+    else await listView(current);
+  } catch (error) { if (current()) problem(error); }
 }
 window.addEventListener("hashchange", route);
 
@@ -313,21 +322,38 @@ function detectorCell(recording, refresh) {
   if (!(job && job.state === "running")) {
     lines.push(el("div", { class: "line" }, el("button", { class: recording.has_log ? "small ghost quiet" : "small", disabled: !recording.parts.length, title: "Reads the recording about once a second with the collector's ad detector. Takes roughly a third as long as the recording.", onclick: async () => {
       if (recording.logs.recording && !confirm("Run the detector over this recording again? The earlier run is replaced.")) return;
-      try { await api("/api/detect" + query(recording.id), { method: "POST" }); } catch (error) { alert(error.message); }
+      try { await api("/api/detect" + query(recording.id, rater()), { method: "POST" }); } catch (error) { alert(error.message); }
       refresh();
     } }, recording.logs.recording ? "Run again" : recording.logs.collector ? "Run over the recording too" : "Run detector")));
   }
   return lines;
 }
 
-async function listView() {
+async function listView(current) {
   const recordings = await api("/api/recordings");
-  // While the detector is running, the list is fetched again every couple of seconds to show how far it is
-  if (recordings.some((recording) => recording.detector && recording.detector.state === "running")) {
-    const timer = setTimeout(route, 2000);
-    leaveView = () => clearTimeout(timer);
-  }
+  if (!current()) return;
   const me = rater();
+  const detectorCells = {};
+  const running = (list) => list.some((recording) => recording.detector && recording.detector.state === "running");
+  // While the detector is running, how far it has got is asked for every couple of seconds. Only its own
+  // cell is redrawn: rebuilding the whole table would take the keyboard's place away and could swallow a click.
+  let timer = null;
+  async function watchDetector() {
+    let latest;
+    try { latest = await api("/api/recordings"); } catch (error) { latest = null; }
+    if (!current()) return;
+    if (latest && !running(latest)) { route(); return; }   // finished: the buttons for the next step change too
+    (latest || []).forEach((recording) => {
+      const cell = detectorCells[recording.id];
+      if (cell && cell.shown !== JSON.stringify(recording.detector)) {
+        cell.shown = JSON.stringify(recording.detector);
+        fill(cell.node, detectorCell(recording, route));
+      }
+    });
+    timer = setTimeout(watchDetector, 2000);
+  }
+  if (running(recordings)) timer = setTimeout(watchDetector, 2000);
+  leaveView = () => clearTimeout(timer);
   const nodes = [
     pagehead("Recordings", recordings.length ? plural(recordings.length, "recording") : ""),
     el("p", { class: "lede" }, "Rate a recording, then compare your rating with the detector. What the detector found stays hidden until you mark your rating as finished.")
@@ -339,6 +365,11 @@ async function listView() {
     return;
   }
   const rows = recordings.map((recording) => {
+    if (recording.unreadable) {
+      return el("tr", {},
+        el("td", {}, el("div", { class: "id" }, recording.id)),
+        el("td", { colspan: 4 }, el("span", { class: "tag" }, "cannot be read"), " A file in this recording's folder is damaged or half-written: ", el("span", { class: "soft" }, recording.unreadable)));
+    }
     const mine = recording.raters.find((entry) => entry.rater === me);
     const others = recording.raters.filter((entry) => entry.rater !== me);
     const link = "#/rate/" + encodeURIComponent(recording.id);
@@ -353,7 +384,7 @@ async function listView() {
     return el("tr", {},
       el("td", {}, when(recording.started_at), el("div", { class: "id" }, recording.id)),
       el("td", {}, [recording.account_label, recording.demographic, recording.location, recording.model].filter(Boolean).join(" · ") || el("span", { class: "soft" }, "recorded without the collector")),
-      el("td", {}, detectorCell(recording, route)),
+      (detectorCells[recording.id] = { shown: JSON.stringify(recording.detector), node: el("td", {}, detectorCell(recording, route)) }).node,
       el("td", {},
         mine ? el("span", { class: "tag" + (mine.finished ? " done" : "") }, mine.finished ? "you: finished" : "you: started") : el("span", { class: "tag" }, "you: not started"),
         // Other raters are named, but not how many ads they found
@@ -369,12 +400,25 @@ async function listView() {
 
 // ------------------------------ rating a recording ------------------------------
 
-async function rateView(folder) {
-  if (!rater()) { location.hash = "#/"; return; }
+function canCount(state, video, now, done) {
+  // Whether the time the video has just reported counts as watched. state: {finished, jumped, lastTime};
+  // video: {seeking, paused, playbackRate}; now: the time reported; done: how far has been watched so far.
+  // It counts when the video is playing, has not just been moved, and has carried on from inside (or at the
+  // edge of) what was already watched.
+  if (state.finished || state.jumped || video.seeking || video.paused) return false;
+  return now > state.lastTime && now - state.lastTime < 2 * video.playbackRate + 0.5 && state.lastTime <= done + 0.5 && now > done;
+}
+
+async function rateView(folder, current) {
+  // Everything this view sends is sent as the rater it was opened as, whatever the box says later
+  const me = rater();
+  if (!me) { location.hash = "#/"; return; }
   const recordings = await api("/api/recordings");
   const recording = recordings.find((entry) => entry.id === folder);
   if (!recording) throw new Error("There is no recording with that name.");
-  const saved = await api("/api/ratings" + query(folder));
+  if (recording.unreadable) throw new Error("This recording cannot be read: " + recording.unreadable);
+  const saved = await api("/api/ratings" + query(folder, me));
+  if (!current()) return;
 
   const state = {
     part: recording.parts[0].file,
@@ -384,9 +428,14 @@ async function rateView(folder) {
     lengths: {},
     finished: saved.finished,
     comparedAt: saved.compared_at,
+    savedAt: saved.saved_at,   // which saved rating this page started from; sent back with each save
     lastTime: 0,
+    jumped: false,             // the video has just been moved, by a click, a key or the browser's own controls
     dirty: false,
-    saveTimer: null
+    saveTimer: null,
+    saving: Promise.resolve(), // saves go one after another, so an older one can never land after a newer one
+    saveFailed: null,          // why the last save failed, or null
+    conflict: false            // the rating on disk is no longer the one this page started from
   };
   const open = () => state.ads.find((ad) => ad.end_s === null || ad.end_s === undefined);
 
@@ -396,6 +445,8 @@ async function rateView(folder) {
   const timeText = el("span", { class: "timecode" });
   const status = el("span", { class: "soft", role: "status" });
   const notice = el("div", { "aria-live": "polite" });
+  const saveNote = el("div", { role: "alert" });
+  const aheadNote = el("div", { "aria-live": "polite" });
   const adButton = el("button", { class: "ad" });
   const marking = el("div", {});
   const list = el("tbody", {});
@@ -414,8 +465,10 @@ async function rateView(folder) {
     state.part = file;
     state.lastTime = at || 0;
     status.textContent = "Getting the video ready…";
-    video.src = "/video" + query(folder, { part: file });
+    video.src = "/video" + query(folder, me, { part: file });
     video.addEventListener("loadedmetadata", () => {
+      // Another file may have been asked for before this one loaded: its length is not this one's
+      if (state.part !== file) return;
       state.lengths[file] = video.duration;
       if (at) video.currentTime = at;
       status.textContent = "";
@@ -432,23 +485,48 @@ async function rateView(folder) {
     draw();
   }
 
-  async function save(extra) {
+  function showSaveState() {
+    // A save that fails must not be missed: marks made after it are only on this page
+    if (state.conflict) {
+      fill(saveNote, el("p", { class: "message warn" }, state.saveFailed + " ", el("button", { class: "small", onclick: () => { state.dirty = false; route(); } }, "Load the saved rating")));
+    } else if (state.saveFailed) {
+      fill(saveNote, el("p", { class: "message warn" }, "NOT saved: " + state.saveFailed + " Your marks since the last save are only on this page. Do not close it. ",
+        el("button", { class: "small", onclick: () => save() }, "Try again")));
+    } else fill(saveNote);
+  }
+
+  function save(leaving) {
+    // Saves are queued. Each one sends the rating as it stands when its turn comes.
     clearTimeout(state.saveTimer);
-    const body = {
+    state.saving = state.saving.then(() => saveNow(leaving));
+    return state.saving;
+  }
+
+  async function saveNow(leaving) {
+    if (state.conflict) return false;
+    const body = JSON.stringify({
+      based_on: state.savedAt,
       finished: state.finished,
       parts: Object.fromEntries(Object.entries(state.watched).map(([file, seconds]) => [file, { rated_until_s: seconds }])),
       ads: state.ads.map((ad) => ({ part: ad.part, start_s: ad.start_s, end_s: ad.end_s === undefined ? null : ad.end_s, label: ad.label, unsure: ad.unsure, note: ad.note }))
-    };
-    Object.assign(body, extra || {});
+    });
+    state.dirty = false;
     try {
-      const result = await api("/api/ratings" + query(folder), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: true });
-      state.dirty = false;
+      // keepalive lets a save finish after the page has gone, but browsers only allow it for small bodies
+      const result = await api("/api/ratings" + query(folder, me), { method: "POST", headers: { "Content-Type": "application/json" }, body: body, keepalive: !!leaving && body.length < 60000 });
       state.finished = result.finished;
       state.comparedAt = result.compared_at;
+      state.savedAt = result.saved_at;
+      state.saveFailed = null;
       status.textContent = "Saved " + new Date(result.saved_at).toLocaleTimeString();
+      showSaveState();
       return true;
     } catch (error) {
-      status.textContent = "NOT saved: " + error.message;
+      state.dirty = true;
+      state.saveFailed = error.message;
+      state.conflict = error.status === 409;
+      status.textContent = "NOT saved";
+      showSaveState();
       return false;
     }
   }
@@ -465,8 +543,10 @@ async function rateView(folder) {
     const ad = open();
     if (!ad) { flash("No ad is being marked. Press S where one starts.", true); return; }
     if (ad.part !== state.part) { flash("The ad being marked started in another file. End it there, or delete it.", true); return; }
-    if (video.currentTime <= ad.start_s) { flash("The end has to be after the start (" + clockTenths(ad.start_s) + ").", true); return; }
-    ad.end_s = Math.round(video.currentTime * 1000) / 1000;
+    // Compared as it will be stored: an end on the same frame as the start would round to the same time
+    const now = Math.round(video.currentTime * 1000) / 1000;
+    if (now <= ad.start_s) { flash("The end has to be after the start (" + clockTenths(ad.start_s) + ").", true); return; }
+    ad.end_s = now;
     flash("");
     changed();
   }
@@ -521,6 +601,17 @@ async function rateView(folder) {
       }),
       el("div", { class: "head", style: "left:" + share(now) }));
     progress.textContent = "Watched " + clock(state.watched[state.part] || 0) + " of " + clock(length) + (recording.parts.length > 1 ? " in this file" : "") + ". " + state.ads.length + (state.ads.length === 1 ? " ad" : " ads") + " marked.";
+
+    // Past what has been watched, nothing that plays counts and ads marked there are left out of the
+    // comparison. Said plainly, with a way back, since the grey bar alone is easy to miss.
+    const done = state.watched[state.part] || 0;
+    const ahead = !state.finished && now > done + 3;
+    const aheadKey = ahead ? "ahead " + Math.floor(done) : "";
+    if (state.aheadKey !== aheadKey) {
+      state.aheadKey = aheadKey;
+      fill(aheadNote, ahead ? el("p", { class: "message warn" }, "You have jumped past what you have watched (" + clock(done) + "). From here on nothing counts as watched, and ads marked here will be left out. ",
+        el("button", { class: "small", onclick: () => { video.currentTime = Math.max(0, (state.watched[state.part] || 0) - 1); } }, "Back to " + clock(done))) : "");
+    }
   }
 
   function drawRuler(length) {
@@ -572,7 +663,7 @@ async function rateView(folder) {
         ad.end_s === null ? "…" : el("a", { href: "#", onclick: (event) => { event.preventDefault(); jump(ad, true); } }, clockTenths(ad.end_s)),
         recording.parts.length > 1 ? el("div", { class: "id" }, ad.part) : ""),
       el("td", {}, el("select", { "aria-label": "What marked ad " + (index + 1) + " as an ad", disabled: state.finished, onchange: (event) => { ad.label = event.target.value; changed(); } },
-        LABELS.map((label) => el("option", { value: label, selected: (ad.label || "") === label }, label || "what marked it?")))),
+        [["", "what marked it?"]].concat(saved.labels).map(([label, name]) => el("option", { value: label, selected: (ad.label || "") === label }, name)))),
       el("td", {}, el("label", {}, el("input", { type: "checkbox", checked: !!ad.unsure, disabled: state.finished, onchange: (event) => { ad.unsure = event.target.checked; changed(); } }), " unsure")),
       el("td", {}, el("input", { type: "text", value: ad.note || "", "aria-label": "Note on ad " + (index + 1), placeholder: "optional", disabled: state.finished, onchange: (event) => { ad.note = event.target.value; changed(); } })),
       el("td", { class: "actions" }, el("div", { class: "row" },
@@ -586,31 +677,39 @@ async function rateView(folder) {
     if (open()) { flash("An ad has a start but no end. Mark where it ends, or cancel it, before finishing.", true); return; }
     if (!watchedAll() && !confirm("You have not watched the whole recording. Only the part you watched will be compared with the detector. Finish anyway?")) return;
     state.finished = true;
+    // If the save fails, the reason stays on screen (see showSaveState) and the rating is not finished
     if (!(await save())) state.finished = false;
     // The detector may have been run over the recording while it was being rated
     try { recording.has_log = (await api("/api/recordings")).find((entry) => entry.id === folder).has_log; } catch (error) { /* keep what was known */ }
+    if (!current()) return;
     state.controlsKey = null;
     flash(state.finished ? "Rating finished. You can now compare it with the detector." : "");
     draw();
   }
   async function reopen() {
-    if (state.comparedAt && !confirm("You have already seen the detector's answers for this recording. You can still correct a slip, but any change is recorded with the rating. Reopen?")) return;
+    if (state.comparedAt && !confirm("You have already seen the detector's answers for this recording. You can still correct a slip, but a change to the ads, or to how far you watched, is recorded with the rating. Reopen?")) return;
     state.finished = false;
-    await save();
+    if (!(await save())) state.finished = true;
+    state.controlsKey = null;
     draw();
   }
 
   video.addEventListener("timeupdate", () => {
     const now = video.currentTime;
     const done = state.watched[state.part] || 0;
-    // Only time that is played through counts as watched: jumping ahead does not
-    if (!video.seeking && now > state.lastTime && now - state.lastTime < 2 * video.playbackRate + 0.5 && state.lastTime <= done + 0.5 && now > done) {
+    // Only time that is played through counts as watched: jumping ahead does not, however short the jump.
+    // After a jump the browser reports the new time before it says the jump is over, so the first report
+    // after one is never counted. A finished rating's watched time does not grow: no ad can be marked in it.
+    if (canCount(state, video, now, done)) {
       state.watched[state.part] = Math.round(now * 1000) / 1000;
       state.dirty = true;
     }
+    // A report that arrives while the jump is still under way does not use up the "just moved" mark
+    if (!video.seeking) state.jumped = false;
     state.lastTime = now;
     draw();
   });
+  video.addEventListener("seeking", () => { state.jumped = true; });
   video.addEventListener("seeked", () => { state.lastTime = video.currentTime; draw(); });
   video.addEventListener("ratechange", draw);
   video.addEventListener("ended", () => { if (state.dirty) save(); });
@@ -636,27 +735,35 @@ async function rateView(folder) {
     if (actions[key]) { event.preventDefault(); actions[key](); }
   }
   document.addEventListener("keydown", keys);
-  const periodic = setInterval(() => { if (state.dirty) save(); }, 15000);
-  const beforeLeaving = () => { if (state.dirty) save(); };
+  const periodic = setInterval(() => { if (state.dirty && !state.conflict) save(); }, 15000);
+  const beforeLeaving = (event) => {
+    if (!state.dirty && !state.saveFailed) return;
+    if (!state.conflict) save(true);
+    // The save may not get through before the page goes, so the browser is asked to check with the rater
+    event.preventDefault();
+    event.returnValue = "";
+  };
   window.addEventListener("beforeunload", beforeLeaving);
   leaveView = () => {
     document.removeEventListener("keydown", keys);
     window.removeEventListener("beforeunload", beforeLeaving);
     clearInterval(periodic);
+    clearTimeout(state.saveTimer);
     video.pause();
-    if (state.dirty) save();
+    // Saved as the rater this view was opened as, even if the "Rating as" box is what sent us away
+    if (state.dirty && !state.conflict) save(true);
   };
 
   show(
     pagehead("Rating", when(recording.started_at), " · ", el("span", { class: "id" }, folder)),
-    notice,
+    saveNote, notice,
     el("div", { class: "rate" },
       el("div", { class: "stage" }, video),
       el("div", { class: "desk" },
         el("div", {},
           el("div", { class: "readout" }, timeText, status),
           partPicker ? el("div", { style: "margin-bottom: var(--s2)" }, partPicker) : "",
-          strip, ruler,
+          strip, ruler, aheadNote,
           el("div", { class: "legend" }, el("span", {}, el("i", {}), "watched"), el("span", {}, el("i", { class: "ad" }), "marked as an ad"))),
         el("div", {}, speedRow, marking),
         el("div", {},
@@ -684,31 +791,42 @@ function figure(big, title, detail, share) {
     el("div", { class: "soft" }, detail));
 }
 
+const RUN_OVER_NOTE = "A run over a recording is not the live collector: it reads a video for as long as it was on screen, where the collector swipes on after a few seconds, and it reads from a smaller picture. Use these figures to develop the method, not as the collector's accuracy.";
 const LOG_NAMES = { collector: "the collector's own log, written while the session ran", recording: "the detector run over the recording afterwards" };
 
-async function compareView(folder, log) {
-  if (!rater()) { location.hash = "#/"; return; }
-  const result = await api("/api/compare" + query(folder, log ? { log: log } : {}));
+async function compareView(folder, log, current) {
+  const me = rater();
+  if (!me) { location.hash = "#/"; return; }
+  const result = await api("/api/compare" + query(folder, me, log ? { log: log } : {}));
+  if (!current()) return;
   const video = el("video", { controls: true, preload: "none", playsinline: true });
-  let loaded = null;
+  // The video is only fetched when "Watch" is first pressed. Where to start is kept in one place and used
+  // as soon as the video knows its length, so pressing "Watch" on another row before then is not lost.
+  let loaded = null, wanted = null;
+  video.addEventListener("loadedmetadata", () => { if (wanted !== null) { video.currentTime = wanted; wanted = null; } });
   function watch(part, seconds) {
     if (!part) return;
     const at = Math.max(0, (seconds || 0) - 1);
     if (loaded !== part) {
       loaded = part;
-      video.src = "/video" + query(folder, { part: part });
-      video.addEventListener("loadedmetadata", () => { video.currentTime = at; video.play(); }, { once: true });
-    } else { video.currentTime = at; video.play(); }
+      wanted = at;
+      video.src = "/video" + query(folder, me, { part: part });
+    } else if (video.readyState >= 1) video.currentTime = at;
+    else wanted = at;
+    // Asking it to play is what makes the browser fetch a video that was not loaded with the page
+    video.play().catch(() => { /* another "Watch" was pressed before this one started */ });
   }
   leaveView = () => video.pause();
-  const frame = (path) => path ? el("img", { class: "frame", loading: "lazy", alt: "The screen as the detector read it", src: "/frame" + query(folder, { path: path }) }) : "";
+  const frame = (path) => path ? el("img", { class: "frame", loading: "lazy", alt: "The screen as the detector read it", src: "/frame" + query(folder, me, { path: path }) }) : "";
 
   const nodes = [pagehead("Comparison", el("span", { class: "id" }, folder))];
   const both = result.logs_present.collector && result.logs_present.recording;
   nodes.push(el("p", { class: "lede" }, "Compared with " + LOG_NAMES[result.log] + ". ",
-    both ? el("button", { class: "small", onclick: () => compareView(folder, result.log === "collector" ? "recording" : "collector").catch(problem) }, "Use " + (result.log === "collector" ? "the run over the recording" : "the collector's log") + " instead") : ""));
-  if (result.log === "recording") nodes.push(el("p", { class: "message" }, "A run over a recording reads each video many more times than the live collector would, and from a smaller picture. Use these figures to develop the method, not as the collector's accuracy."));
-  if (result.edited_after_comparison) nodes.push(el("p", { class: "message warn" }, "This rating was changed after its rater had seen the detector's answers."));
+    // Going by the address, like every other move between views, so that the video here is stopped first
+    both ? el("button", { class: "small", onclick: () => { location.hash = "#/compare/" + encodeURIComponent(folder) + "/" + (result.log === "collector" ? "recording" : "collector"); } }, "Use " + (result.log === "collector" ? "the run over the recording" : "the collector's log") + " instead") : ""));
+  if (result.log === "recording") nodes.push(el("p", { class: "message" }, RUN_OVER_NOTE));
+  if (result.edited_after_comparison) nodes.push(el("p", { class: "message warn" }, "The ads in this rating, or how far was watched, were changed after its rater had seen the detector's answers."));
+  if (result.start_time_guessed.length) nodes.push(el("p", { class: "message warn" }, "The recorder never said when " + result.start_time_guessed.join(", ") + " began, so its start time is a guess. The rating and the log may be out of step there, which makes real ads look missed. Check a few by watching them before trusting these figures."));
   nodes.push(el("div", { class: "figures" },
     figure(percent(result.sensitivity), "Ads caught", result.caught + " of " + result.rated_ads + " rated ads. " + range(result.sensitivity_range), result.sensitivity),
     figure(percent(result.precision), "Flags that were right", result.right_flags + " of " + result.detector_flags + " videos flagged. " + range(result.precision_range), result.precision),
@@ -767,16 +885,20 @@ function kappaCell(agreement) {
   return [num(agreement.kappa), agreement.kappa_range ? el("div", { class: "range" }, num(agreement.kappa_range[0]) + " to " + num(agreement.kappa_range[1])) : ""];
 }
 
-async function statisticsView(log) {
-  if (!rater()) {
+async function statisticsView(log, current) {
+  const me = rater();
+  if (!me) {
     show(pagehead("Statistics"), el("p", { class: "message warn" }, "Type your initials in the “Rating as” box at the top right. The figures only cover recordings you have finished rating, so the page needs to know who is looking."));
     return;
   }
-  const address = "/api/statistics?" + new URLSearchParams(Object.assign({ rater: rater() }, log ? { log: log } : {})).toString();
+  const address = "/api/statistics?" + new URLSearchParams(Object.assign({ rater: me }, log ? { log: log } : {})).toString();
   const figures = await api(address);
+  if (!current()) return;
   const all = figures.detector.all;
   const nodes = [pagehead("Statistics", plural(figures.recordings, "recording") + " · " + plural(figures.ratings, "finished rating"))];
   if (figures.held_back.length) nodes.push(el("p", { class: "message" }, plural(figures.held_back.length, "recording") + (figures.held_back.length === 1 ? " is" : " are") + " left out because you have not finished rating " + (figures.held_back.length === 1 ? "it" : "them") + ". Figures for a recording are only shown to someone who has rated it."));
+  figures.unreadable.forEach((entry) => nodes.push(el("p", { class: "message warn" }, "Left out, because a file in it cannot be read: ", el("span", { class: "id" }, entry.id), " (" + entry.problem + ")")));
+  if (figures.start_time_guessed.length) nodes.push(el("p", { class: "message warn" }, "The recorder never said when " + plural(figures.start_time_guessed.length, "recording") + " began (" + figures.start_time_guessed.join(", ") + "), so the start time is a guess. Ratings and log may be out of step there, which makes real ads look missed."));
   if (!figures.recordings) {
     nodes.push(el("p", { class: "lede" }, "Nothing to show yet. Once you finish rating a recording it is counted here, together with everyone else who has rated it."));
     show(...nodes);
@@ -788,11 +910,11 @@ async function statisticsView(log) {
   const kinds = { collector: "Collector's own log", recording: "Run over the recording" };
   if (figures.logs.collector && figures.logs.recording) {
     detector.push(el("div", { class: "group", style: "margin-bottom: var(--s4)" }, el("span", { class: "label" }, "Detector log"),
-      el("div", { class: "seg" }, Object.keys(kinds).map((kind) => el("button", { class: figures.log === kind ? "on" : "", "aria-pressed": String(figures.log === kind), onclick: () => statisticsView(kind).catch(problem) }, kinds[kind] + " (" + figures.logs[kind] + ")")))));
+      el("div", { class: "seg" }, Object.keys(kinds).map((kind) => el("button", { class: figures.log === kind ? "on" : "", "aria-pressed": String(figures.log === kind), onclick: () => { location.hash = "#/statistics/" + kind; } }, kinds[kind] + " (" + figures.logs[kind] + ")")))));
   } else {
     detector.push(el("p", { class: "lede" }, "Against " + LOG_NAMES[figures.log] + ", in " + plural(figures.logs[figures.log], "recording") + "."));
   }
-  if (figures.log === "recording") detector.push(el("p", { class: "message" }, "A run over a recording reads each video many more times than the live collector would, and from a smaller picture. Use these figures to develop the method, not as the collector's accuracy."));
+  if (figures.log === "recording") detector.push(el("p", { class: "message" }, RUN_OVER_NOTE));
   if (!all.ratings) {
     detector.push(el("p", { class: "soft" }, "None of the recordings you have rated has this kind of detector log."));
   } else {
@@ -800,19 +922,19 @@ async function statisticsView(log) {
       figure(percent(all.sensitivity), "Ads caught", all.caught + " of " + all.rated_ads + " rated ads. " + range(all.sensitivity_range), all.sensitivity),
       figure(percent(all.precision), "Flags that were right", all.right_flags + " of " + all.detector_flags + " videos flagged. " + range(all.precision_range), all.precision),
       figure(percent(all.specificity), "Ordinary videos left alone", (all.ordinary_videos - all.false_flags) + " of " + all.ordinary_videos + ". " + range(all.specificity_range), all.specificity),
-      figure(num(all.agreement.kappa), "Agreement with the raters", "Cohen's kappa over " + plural(all.videos, "video") + (all.agreement.kappa_range ? ". 95% range " + num(all.agreement.kappa_range[0]) + " to " + num(all.agreement.kappa_range[1]) : ""))));
+      figure(num(all.video_by_video.kappa), "Agreement with the raters", "Cohen's kappa over " + plural(all.videos, "video") + (all.video_by_video.kappa_range ? ". 95% range " + num(all.video_by_video.kappa_range[0]) + " to " + num(all.video_by_video.kappa_range[1]) : ""))));
     const everyone = figures.detector.by_rater.map((counts) => [counts.rater, counts]);
     if (everyone.length > 1) everyone.push(["All ratings", all]);
     const rowsOf = (cells) => everyone.map(([name, counts]) => Object.assign(cells(name, counts), { total: counts === all && everyone.length > 1 }));
     detector.push(dataTable("The detector against each rater", [["Rater"], ["Ratings", true], ["Videos", true], ["Ads marked", true], ["Caught", true], ["Ads caught", true],
       ["Flagged", true], ["False flags", true], ["Flags right", true], ["Left alone", true], ["Kappa", true]],
       rowsOf((name, counts) => [name, counts.ratings, counts.videos, counts.rated_ads, counts.caught, shareCell(counts.sensitivity, counts.sensitivity_range),
-        counts.detector_flags, counts.false_flags, shareCell(counts.precision, counts.precision_range), shareCell(counts.specificity, counts.specificity_range), kappaCell(counts.agreement)])));
+        counts.detector_flags, counts.false_flags, shareCell(counts.precision, counts.precision_range), shareCell(counts.specificity, counts.specificity_range), kappaCell(counts.video_by_video)])));
     const notes = [];
     if (all.ratings > figures.logs[figures.log]) notes.push("A recording that two people rated is counted once for each of them in “All ratings”.");
     if (all.rated_ads_unsure) notes.push("Leaving out the " + plural(all.rated_ads_unsure, "ad") + " marked unsure, " + percent(all.sensitivity_sure_only) + " were caught.");
     if (all.rated_ads_with_no_video) notes.push(plural(all.rated_ads_with_no_video, "rated ad") + " lined up with no video in the log at all, and count as missed.");
-    if (all.edited_after_comparison) notes.push(plural(all.edited_after_comparison, "rating") + " changed after the rater had seen the answers " + (all.edited_after_comparison === 1 ? "is" : "are") + " included.");
+    if (all.ratings_edited_after_comparison) notes.push(plural(all.ratings_edited_after_comparison, "rating") + " changed after the rater had seen the answers " + (all.ratings_edited_after_comparison === 1 ? "is" : "are") + " included.");
     const agreed = figures.detector.agreed, disputed = figures.detector.disputed;
     if (agreed.videos) notes.push("Where every rater of a recording agreed (" + plural(agreed.videos, "video") + "), the detector flagged " + agreed.ads_flagged + " of " + agreed.ads + " ads and " + agreed.ordinary_flagged + " of " + agreed.ordinary + " ordinary videos.");
     if (disputed.videos) notes.push("The raters disagreed about " + plural(disputed.videos, "video") + ". The detector flagged " + disputed.flagged + " of them, which agrees with " + disputed.by_rater.map((side) => side.rater + " on " + side.detector_agreed + " of " + side.videos).join(" and with ") + ".");
@@ -821,7 +943,7 @@ async function statisticsView(log) {
     // What the study measures in the end, and how far the detector's count is from a person's
     detector.push(el("h3", { class: "sub" }, "Ads per 100 videos"));
     const signed = (value) => (value > 0 ? "+" : value < 0 ? "−" : "") + Math.abs(value).toFixed(1);
-    detector.push(dataTable("Ads per 100 videos, by the rater's count and by the detector's", [["Rater"], ["Videos", true], ["By the rater", true], ["By the detector", true], ["Detector minus rater", true]],
+    detector.push(dataTable("Ads per 100 logged videos: the ads the rater marked, and the videos the detector flagged", [["Rater"], ["Videos", true], ["Ads the rater marked", true], ["Videos the detector flagged", true], ["Detector minus rater", true]],
       rowsOf((name, counts) => [name, counts.videos, num(counts.ads_per_100_rater, 1), num(counts.ads_per_100_detector, 1),
         counts.videos ? signed(counts.ads_per_100_detector - counts.ads_per_100_rater) : "n/a"]), true));
 
@@ -851,12 +973,12 @@ async function statisticsView(log) {
       figures.pairs.map((pair) => [pair.first + " and " + pair.second, pair.recordings, clock(pair.shared_seconds), pair.matched, pair.first_only, pair.second_only, percent(pair.ad_agreement),
         pair.median_start_difference_s === null ? "n/a" : num(pair.median_start_difference_s, 1) + " s", pair.median_end_difference_s === null ? "n/a" : num(pair.median_end_difference_s, 1) + " s",
         pair.labels_compared ? pair.labels_same + " of " + pair.labels_compared : "n/a", percent(pair.time_overlap)])));
-    if (figures.pairs.some((pair) => pair.videos.total)) {
+    if (figures.pairs.some((pair) => pair.video_by_video.total)) {
       between.push(el("h3", { class: "sub" }, "Video by video"));
       between.push(dataTable("Raters compared video by video", [["Raters"], ["Videos", true], ["Both: ad", true], ["Only the first", true], ["Only the second", true], ["Both: not an ad", true],
         ["Agree", true], ["Kappa", true], ["Agree on ads", true], ["Agree on ordinary videos", true]],
-        figures.pairs.filter((pair) => pair.videos.total).map((pair) => [pair.first + " and " + pair.second, pair.videos.total, pair.videos.both, pair.videos.first_only, pair.videos.second_only, pair.videos.neither,
-          percent(pair.videos.agreement), kappaCell(pair.videos), percent(pair.videos.positive_agreement), percent(pair.videos.negative_agreement)])));
+        figures.pairs.filter((pair) => pair.video_by_video.total).map((pair) => [pair.first + " and " + pair.second].concat(((videos) => [videos.total, videos.both, videos.first_only, videos.second_only, videos.neither,
+          percent(videos.agreement), kappaCell(videos), percent(videos.positive_agreement), percent(videos.negative_agreement)])(pair.video_by_video)))));
     }
   }
   nodes.push(el("section", { class: "block" }, between));
@@ -867,7 +989,7 @@ async function statisticsView(log) {
       figures.raters.map((person) => [person.rater, person.recordings, clock(person.watched_seconds), person.ads, person.unsure, num(person.ads_per_hour, 1),
         person.median_ad_seconds === null ? "n/a" : num(person.median_ad_seconds, 1) + " s",
         Object.entries(person.labels).sort((one, other) => other[1] - one[1]).map(([label, count]) => label + " " + count).join(", ") || el("span", { class: "soft" }, "no ads"),
-        person.edited_after_comparison]))));
+        person.ratings_edited_after_comparison]))));
 
   // ---- recording by recording ----
   const recordingRows = [];
@@ -875,17 +997,19 @@ async function statisticsView(log) {
     index === 0 ? [when(recording.started_at), el("div", { class: "id" }, recording.id)] : "",
     rating.rater, clock(rating.watched_seconds), rating.ads,
     rating.caught === undefined ? "" : rating.caught, rating.missed === undefined ? "" : rating.missed, rating.false_flags === undefined ? "" : rating.false_flags,
-    rating.rater === rater() && recording.logs[figures.log] ? el("a", { href: "#/compare/" + encodeURIComponent(recording.id) }, "Comparison") : ""])));
+    // The link names the log these figures were worked out against, so the comparison it opens matches the row
+    rating.rater === me && recording.logs[figures.log] ? el("a", { href: "#/compare/" + encodeURIComponent(recording.id) + "/" + figures.log }, "Comparison") : ""])));
   nodes.push(el("section", { class: "block" }, el("h2", { class: "section" }, "Recording by recording"),
     dataTable("Each rating of each recording", [["Recording"], ["Rater"], ["Watched", true], ["Ads marked", true], ["Caught", true], ["Missed", true], ["False flags", true], [el("span", { class: "hide" }, "Open")]], recordingRows)));
 
   nodes.push(el("details", {}, el("summary", {}, "How these are worked out"), el("ul", {},
-    el("li", {}, "A video in the detector's log is a rated ad when the two overlap by at least " + Math.round(100 * figures.overlap_share) + "% of the shorter one. An ad is caught when a video that is it was flagged. Only what a rater watched is compared."),
+    el("li", {}, "A video in the detector's log is a rated ad when the two overlap by at least " + Math.round(100 * figures.overlap_share) + "% of the shorter one. An ad is caught when a video that is it was flagged. Only what a rater watched is compared: an ad counts when it starts inside what was watched, and a video when its middle is inside it or it is one of those ads."),
     el("li", {}, "The ranges under the shares are 95% Wilson ranges."),
     el("li", {}, "Kappa is Cohen's kappa, video by video, with the usual large-sample 95% range. Ads are rare, so agreement on ads and on ordinary videos is also given separately."),
     el("li", {}, "Two raters' marks are the same ad under the same overlap rule, and only the part of a recording both watched is compared. “Agreement on ads” is the share of all their marks that the other also made."),
     el("li", {}, "Krippendorff's alpha takes all raters at once, over the videos more than one of them judged."),
-    el("li", {}, "Ads per 100 videos is what the study measures in the end: by the rater's count and by the detector's, over the same videos.")),
+    el("li", {}, "Ads per 100 videos is what the study measures in the end. Both counts are per 100 videos in the detector's log: the ads the rater marked (each once, however the log split it up), and the videos the detector flagged."),
+    el("li", {}, "“Changed after seeing answers” counts ratings whose ads, or how far was watched, were changed after their rater had seen a comparison or these figures. Notes are not tracked, and reopening without changing anything does not count.")),
     el("p", {}, el("a", { href: address, target: "_blank", rel: "noopener" }, "Open these figures as JSON"), ", or print them with ", el("kbd", {}, "python -m tiktok_scraper.Rater.server --statistics"), ".")));
   show(...nodes);
 }

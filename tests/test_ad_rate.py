@@ -97,3 +97,70 @@ def test_a_few_videos_are_not_enough_to_raise_the_alarm(ad_rate, tmp_path):
 def test_an_account_that_never_had_ads_is_not_called_a_drop(ad_rate, tmp_path):
     make_session(tmp_path, "2026-12-02", "09:00:00", videos=300, ads=0, label="a03")
     assert ad_rate.report(ad_rate.load_sessions([str(tmp_path)])) == []
+
+
+def test_a_day_with_few_videos_does_not_set_the_bar_for_later_days(ad_rate, tmp_path):
+    # Five ads in ten videos is 50 per 100, but ten videos say too little to judge later days by
+    make_session(tmp_path, "2026-12-01", "09:00:00", videos=10, ads=5, label="a01")
+    make_session(tmp_path, "2026-12-02", "09:00:00", videos=200, ads=20, label="a01")
+    make_session(tmp_path, "2026-12-03", "09:00:00", videos=200, ads=18, label="a01")
+    sessions = ad_rate.load_sessions([str(tmp_path)])
+    days = ad_rate.days_of(sessions)
+    assert [day["dropped"] for day in days] == [False, False, False]
+    assert [day["best_before"] for day in days] == [None, None, 10.0]
+    # Nor does it set the bar the newest videos are held to
+    assert ad_rate.report(sessions) == []
+
+
+def test_the_label_is_taken_from_the_rows_when_the_session_record_has_none(ad_rate, tmp_path):
+    folder = make_session(tmp_path, "2026-12-02", "09:00:00", videos=10, ads=1, label="a01")
+    os.remove(os.path.join(folder, "session.json"))
+    session, = ad_rate.load_sessions([str(tmp_path)])
+    assert session["account"] == "a01" and session["labelled"]
+
+
+@pytest.mark.parametrize("asked, found", [("a-01", 2), ("A_01", 2), (" a 01 ", 2), ("18M_calgary_02NK", 1), ("18m-calgary-02nk", 1), ("a02", 0)])
+def test_one_account_can_be_asked_for_however_its_name_is_typed(ad_rate, tmp_path, capsys, asked, found):
+    # The collector stores a label typed as "A_01" as "a-01"
+    make_session(tmp_path, "2026-12-02", "09:00:00", videos=60, ads=6, label="a-01")
+    make_session(tmp_path, "2026-12-02", "10:00:00", videos=60, ads=6, label="a-01")
+    make_session(tmp_path, "2026-12-02", "11:00:00", videos=60, ads=6)
+    assert ad_rate.main(["--dir", str(tmp_path), "--account", asked, "--sessions"]) == 0
+    printed = capsys.readouterr().out
+    # Each session listed has a line ending in its own ads per 100
+    assert printed.count("/100\n") == found
+    assert ("No sessions with a log were found for the account" in printed) == (found == 0)
+
+
+def test_the_exit_code_says_when_an_account_has_dropped(ad_rate, tmp_path, capsys):
+    make_session(tmp_path, "2026-12-02", "09:00:00", videos=150, ads=30, label="a01")
+    assert ad_rate.main(["--dir", str(tmp_path)]) == 0
+    make_session(tmp_path, "2026-12-03", "09:00:00", videos=200, ads=1, label="a01")
+    assert ad_rate.main(["--dir", str(tmp_path)]) == 2
+    assert "WARNING" in capsys.readouterr().out
+
+
+def test_a_session_that_cannot_be_read_is_named_and_the_rest_still_reported(ad_rate, tmp_path, capsys):
+    make_session(tmp_path, "2026-12-02", "09:00:00", videos=150, ads=30, label="a01")
+    make_session(tmp_path, "2026-12-03", "09:00:00", videos=200, ads=1, label="a01")
+    # A collector that was cut off left half a line at the end: the whole rows before it still count
+    cut_off = make_session(tmp_path, "2026-12-03", "12:00:00", videos=40, ads=0, label="a01")
+    with open(os.path.join(cut_off, "impressions.jsonl"), "a", encoding="utf-8") as file:
+        file.write('{"session_id": "x", "index": 41, "shown_at": "2026-12-0')
+    # A bad line in the middle, and a session record cut short: neither can be trusted
+    damaged = make_session(tmp_path, "2026-12-03", "13:00:00", videos=30, ads=0, label="a02")
+    with open(os.path.join(damaged, "impressions.jsonl"), encoding="utf-8") as file:
+        lines = file.read().splitlines()
+    with open(os.path.join(damaged, "impressions.jsonl"), "w", encoding="utf-8") as file:
+        file.write("\n".join(lines[:5] + ['{"index": 6, "shown'] + lines[6:]) + "\n")
+    half = make_session(tmp_path, "2026-12-03", "14:00:00", videos=30, ads=0, label="a03")
+    with open(os.path.join(half, "session.json"), "w", encoding="utf-8") as file:
+        file.write('{"session_id": "20261203at140000_18M_calgary_02NK", "account_la')
+    unreadable = []
+    sessions = ad_rate.load_sessions([str(tmp_path)], unreadable)
+    assert [(session["account"], session["videos"]) for session in sessions] == [("a01", 150), ("a01", 200), ("a01", 40)]
+    assert unreadable == [(os.path.basename(damaged), "line 6 of impressions.jsonl cannot be read"), (os.path.basename(half), "session.json cannot be read")]
+    # The account that dropped still gets its warning, and the sessions left out are named
+    assert ad_rate.main(["--dir", str(tmp_path)]) == 2
+    printed = capsys.readouterr().out
+    assert "WARNING: the ad rate has dropped on a01" in printed and printed.count("LEFT OUT, could not be read") == 2

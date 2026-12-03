@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import re
 import time
 
 # External Dependency Imports
@@ -208,14 +209,30 @@ def iso_time(timestamp):
     return datetime.datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="milliseconds")
 
 
+def clean_label(text):
+    # "Red Deer" -> "red-deer": lower case, hyphens for anything that is not a letter or number. Used for
+    # everything a person types that goes into a folder or file name, where underscores separate the parts:
+    # the location, the account label and a rater's name. The rater page has its own copy of this rule
+    # (rater() in Rater/page.html), which must be kept the same.
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").strip().lower()).strip("-")
+
+
+# Where the collector's own log and its frames go, inside the session folder
+COLLECTOR_STORE = ("impressions.jsonl", "frames")
+
+
 class ImpressionLog:
     # One JSON line per video in <session_dir>/impressions.jsonl. The video on screen is
     # held in memory and its row is written when the next read confirms it was left, or
     # when the session ends. Each row is flushed to disk as it is written.
 
-    def __init__(self, session_dir, session_id, meta=None, file_name="impressions.jsonl", frames_folder="frames"):
-        # file_name and frames_folder are only changed for a log that is not the collector's own, such as
-        # the detector run over a recording afterwards
+    def __init__(self, session_dir, session_id, meta=None, store=COLLECTOR_STORE):
+        # store: (the log's file name, the folder its frames go in). Only changed for a log that is not the
+        # collector's own, such as the detector run over a recording afterwards. The two are given together
+        # so that a second log can never number its frames into the collector's folder and overwrite them.
+        file_name, frames_folder = store
+        if store != COLLECTOR_STORE and (file_name == COLLECTOR_STORE[0] or frames_folder == COLLECTOR_STORE[1]):
+            raise ValueError("A log that is not the collector's own needs its own file name and its own frames folder.")
         self.session_dir = session_dir
         self.session_id = session_id
         self.meta = dict(meta or {})

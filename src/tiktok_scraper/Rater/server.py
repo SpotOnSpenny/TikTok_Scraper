@@ -32,6 +32,10 @@ from tiktok_scraper.Rater import compare, pooled, replay
 # ratings_<rater>.json. Nothing leaves this computer: the server only answers the browser
 # on this machine, and the page loads nothing from the internet.
 #
+# There are no accounts: a rater is whoever the "Rating as" box names. The rules above keep
+# an honest rater from being swayed by accident. They do not stop someone who types another
+# person's name to look at their rating.
+#
 # The Statistics page takes every finished rating together (see pooled.py). It follows the
 # same rule: a rater is only shown figures for recordings they have finished rating.
 
@@ -50,12 +54,25 @@ def default_output_dir():
 
 
 def find_recordings(output_dir):
-    # Every folder in Output that holds a recording, as ids like "20261201at..." or "recordings/2026...", newest first
+    # Every folder in Output that holds a recording, as ids like "20261201at..." or "recordings/2026...", newest
+    # first. A folder whose name the page could not ask for (a copy that Windows named "... - Copy", say) is
+    # left out: see folders_left_out.
     found = []
     for pattern, prefix in [("*", ""), (os.path.join("recordings", "*"), "recordings/")]:
         for record in glob.glob(os.path.join(output_dir, pattern, compare.RECORD_FILE)):
             found.append(prefix + os.path.basename(os.path.dirname(record)))
-    return sorted(set(found), key=lambda name: name.split("/")[-1], reverse=True)
+    return sorted({name for name in found if FOLDER_PATTERN.fullmatch(name)}, key=lambda name: name.split("/")[-1], reverse=True)
+
+
+def folders_left_out(output_dir):
+    # Folders that hold a recording but are not listed, because of a space or other odd character in the name
+    found = []
+    for pattern in ["*", os.path.join("recordings", "*")]:
+        for record in glob.glob(os.path.join(output_dir, pattern, compare.RECORD_FILE)):
+            name = os.path.relpath(os.path.dirname(record), output_dir).replace(os.sep, "/")
+            if not FOLDER_PATTERN.fullmatch(name):
+                found.append(name)
+    return sorted(found)
 
 
 def folder_path(output_dir, folder_id):
@@ -92,8 +109,51 @@ def describe_recording(output_dir, folder_id, jobs=None):
         "demographic": session.get("demographic"),
         "location": session.get("location"),
         "model": (session.get("device") or {}).get("model"),
+        # Who has rated it and whether they have finished. Not how many ads they found.
         "raters": compare.list_raters(folder)
     }
+
+
+def describe_all(output_dir, jobs=None):
+    # The list of recordings. One whose files cannot be read is still listed, by name and with the reason,
+    # so that one damaged folder does not hide all the others.
+    listed = []
+    for folder_id in find_recordings(output_dir):
+        try:
+            listed.append(describe_recording(output_dir, folder_id, jobs))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            listed.append({"id": folder_id, "unreadable": compare.problem_in_words(error)})
+    return listed
+
+
+def with_decode_times(packets):
+    # A recording's packets, each with the decode time an .mp4 needs. A video with pictures stored out of
+    # order (B-frames) comes out of an .mkv with no decode time on its first few packets, the opening
+    # picture among them. They are given times counting back from the first one that has it. Dropping
+    # them instead loses the start of the video.
+    waiting, last = {}, {}
+    for packet in packets:
+        if packet.size == 0:
+            # The empty packet that marks the end
+            continue
+        stream = packet.stream.index
+        if packet.dts is None:
+            if stream not in last:
+                waiting.setdefault(stream, []).append(packet)
+                continue
+            packet.dts = last[stream] + 1
+        held = waiting.pop(stream, [])
+        step = max(1, packet.duration or 1)
+        for place, earlier in enumerate(held):
+            earlier.dts = packet.dts - (len(held) - place) * step
+            yield earlier
+        last[stream] = packet.dts
+        yield packet
+    # A stream that never gave a decode time is taken to be in the order it should be shown
+    for held in waiting.values():
+        for place, packet in enumerate(held):
+            packet.dts = packet.pts if packet.pts is not None else place
+            yield packet
 
 
 def make_playable(source, target):
@@ -105,12 +165,17 @@ def make_playable(source, target):
             if stream.type in ("video", "audio"):
                 # The name of this call changed between versions of the video library
                 streams[stream.index] = playable.add_stream_from_template(stream) if hasattr(playable, "add_stream_from_template") else playable.add_stream(template=stream)
-        for packet in recording.demux([stream for stream in recording.streams if stream.index in streams]):
-            if packet.dts is None:
-                continue
+        for packet in with_decode_times(recording.demux([stream for stream in recording.streams if stream.index in streams])):
             packet.stream = streams[packet.stream.index]
             playable.mux(packet)
     os.replace(target + ".part", target)
+
+
+def problem_in_words(error):
+    # What the page is told when something went wrong that is not the rater's doing
+    if isinstance(error, compare.Damaged):
+        return f"{error} This is a problem with a file on this computer, not with your rating."
+    return compare.problem_in_words(error)
 
 
 class RaterServer(ThreadingHTTPServer):
@@ -122,9 +187,15 @@ class RaterServer(ThreadingHTTPServer):
         # One at a time for making playable copies and for writing ratings
         self.video_lock = threading.Lock()
         self.ratings_lock = threading.Lock()
-        # Detector runs started from the page, by recording: {"state": "running"|"done"|"failed", "progress", "message"}
+        # Detector runs started from the page, by recording: {"state": "running"|"done"|"failed", "progress", "message"}.
+        # A job is never changed once it is in here: set_job puts a new one in its place under the lock, so a
+        # request that is reading one always sees it whole.
         self.jobs = {}
         self.jobs_lock = threading.Lock()
+
+    def set_job(self, folder_id, **changes):
+        with self.jobs_lock:
+            self.jobs[folder_id] = dict(self.jobs.get(folder_id) or {}, **changes)
 
     def start_detector(self, folder_id, folder, run=None):
         # Starts the detector over one recording in the background. One runs at a time: reading the
@@ -137,18 +208,14 @@ class RaterServer(ThreadingHTTPServer):
         return True
 
     def run_detector(self, folder_id, folder, run):
-        job = self.jobs[folder_id]
-
-        def progress(share):
-            job["progress"] = round(share, 3)
-            job["message"] = "Reading the recording"
         try:
-            record = run(folder, progress)
+            record = run(folder, lambda share: self.set_job(folder_id, progress=round(share, 3), message="Reading the recording"))
             # How many videos it found is not an answer about ads, so it can be shown
-            job.update(state="done", progress=1.0, message=f"Finished: {record['videos']} video(s) found in {round(record['took_seconds'] / 60, 1)} minutes")
+            self.set_job(folder_id, state="done", progress=1.0, message=f"Finished: {record['videos']} video(s) found in {round(record['took_seconds'] / 60, 1)} minutes")
         except Exception as error:
             print(f"Rater: the detector failed on {folder_id} ({type(error).__name__}: {error})")
-            job.update(state="failed", message=f"{type(error).__name__}: {error}")
+            # An earlier finished run, if there was one, is still in place
+            self.set_job(folder_id, state="failed", message=str(error) if isinstance(error, ValueError) else f"{type(error).__name__}: {error}")
 
     def playable_copy(self, folder, part):
         # The path of the browser-playable copy of one video file, made (or made again) if needed
@@ -218,17 +285,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/":
                 self.send_file(PAGE_PATH, "text/html; charset=utf-8", cache=False)
             elif path == "/api/recordings":
-                self.send_json([describe_recording(self.server.output_dir, folder_id, self.server.jobs) for folder_id in find_recordings(self.server.output_dir)])
+                self.send_json(describe_all(self.server.output_dir, self.server.jobs))
             elif path == "/api/ratings":
+                # A rater's own rating, with the labels an ad can be marked with
                 folder = self.folder_or_fail(query)
                 if folder:
-                    self.send_json(compare.load_ratings(folder, query.get("rater")))
+                    self.send_json(dict(compare.load_ratings(folder, query.get("rater")), labels=compare.RATER_LABELS))
             elif path == "/api/compare":
                 folder = self.folder_or_fail(query)
                 if folder:
                     try:
                         with self.server.ratings_lock:
-                            result = compare.compare_folder(folder, query.get("rater"), log=query.get("log") or None)
+                            result = compare.compare_folder(folder, query.get("rater"), mark_seen=True, log=query.get("log") or None)
+                    except compare.Damaged:
+                        # A file on this computer is at fault, not the rating: reported and printed below
+                        raise
                     except ValueError as error:
                         self.fail(409, str(error))
                     else:
@@ -238,7 +309,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.fail(400, "Type your initials first. The figures only cover recordings you have finished rating.")
                 else:
                     with self.server.ratings_lock:
-                        self.send_json(pooled.pooled(all_folders(self.server.output_dir), viewer=query.get("rater"), log=query.get("log") or None))
+                        figures = pooled.pooled(all_folders(self.server.output_dir), viewer=query.get("rater"), log=query.get("log") or None, mark_seen=True)
+                    self.send_json(figures)
             elif path == "/video":
                 folder = self.folder_or_fail(query)
                 part = self.part_or_fail(folder, query) if folder else None
@@ -248,13 +320,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_frame(query)
             else:
                 self.fail(404, "Not found.")
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             # The browser stopped listening, as it does whenever the video is moved to another place
             pass
         except Exception as error:
             print(f"Rater: {self.path} failed ({type(error).__name__}: {error})")
             try:
-                self.fail(500, f"{type(error).__name__}: {error}")
+                self.fail(500, problem_in_words(error))
             except OSError:
                 pass
 
@@ -277,19 +349,44 @@ class Handler(BaseHTTPRequestHandler):
                 return
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > LONGEST_BODY:
+                # What was sent is read and thrown away first (within reason), so that the browser gets this
+                # answer and not a dropped connection
+                left = min(max(length, 0), 16 * LONGEST_BODY)
+                while left > 0:
+                    piece = self.rfile.read(min(CHUNK, left))
+                    if not piece:
+                        break
+                    left -= len(piece)
+                self.close_connection = True
                 self.fail(400, "The rating sent was empty or too long.")
                 return
             try:
                 submitted = json.loads(self.rfile.read(length))
+            except ValueError:
+                self.fail(400, "The rating sent could not be read.")
+                return
+            try:
                 with self.server.ratings_lock:
                     saved = compare.save_ratings(folder, query.get("rater"), submitted)
-            except (ValueError, KeyError, TypeError) as error:
+            except compare.Conflict as error:
+                self.fail(409, str(error))
+                return
+            except compare.Damaged:
+                raise
+            except ValueError as error:
+                # Something wrong with what was sent, in words the rater can act on. Anything else that goes
+                # wrong in saving is this program's fault and is reported as such below, not as the rater's.
                 self.fail(400, str(error) or "The rating could not be read.")
                 return
             self.send_json(saved)
+        except ConnectionError:
+            pass
         except Exception as error:
             print(f"Rater: {self.path} failed ({type(error).__name__}: {error})")
-            self.fail(500, f"{type(error).__name__}: {error}")
+            try:
+                self.fail(500, problem_in_words(error))
+            except OSError:
+                pass
 
     def send_frame(self, query):
         # A stored screenshot from the session, shown beside a miss or a false flag. Only for a rater who
@@ -377,8 +474,9 @@ if __name__ == '__main__':
         print(f"\rDone: {made['videos']} video(s) found in {made['took_seconds']} seconds. Rate the recording, then compare.")
         quit(0)
     if args.statistics:
-        # Printing does not count as the rater having seen the answers: that is only written down by the page
-        figures = pooled.pooled(all_folders(output), viewer=args.rater, log=args.log, mark_seen=False)
+        # Printing, here and for --compare below, is the researcher looking. It does not count as the rater
+        # having seen the answers: that is only written down when the page shows them.
+        figures = pooled.pooled(all_folders(output), viewer=args.rater, log=args.log)
         print(json.dumps(figures, indent=1) if args.json else pooled.report(figures))
         quit(0)
     if args.compare:
@@ -398,6 +496,8 @@ if __name__ == '__main__':
         print(f"Could not start on port {args.port} ({error}). Is the rater already running? Try --port with another number.")
         quit(1)
     print(f"Rater running. Open http://127.0.0.1:{args.port} in a browser. {len(find_recordings(output))} recording(s) found in {output}.")
+    for name in folders_left_out(output):
+        print(f"  Not listed: {name!r} holds a recording, but its name has a space or other character the page cannot use. Rename the folder to list it.")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()

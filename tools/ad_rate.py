@@ -5,6 +5,11 @@ import glob
 import json
 import os
 import statistics
+import sys
+
+# Internal Dependency Imports
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+from tiktok_scraper.Core.impression import clean_label
 
 #######################################################################################
 #                                        Notes:                                       #
@@ -20,7 +25,11 @@ import statistics
 #
 # Sessions are grouped by the account label given to the collector with --account. Sessions
 # without a label are grouped by demographic, city and phone, which is only right if one
-# account was used on that phone.
+# account was used on that phone. --account here takes either kind of name as the report
+# prints it; capitals, spaces and underscores make no difference.
+#
+# It ends with exit code 2 when an account's ad rate has dropped, so a script that runs it
+# can tell, and 0 otherwise. A session whose files cannot be read is named and left out.
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_DIR = os.path.join(REPO_DIR, "src", "Output")
@@ -34,19 +43,32 @@ LATEST_VIDEOS = 100
 
 
 def load_session(folder):
-    # One session's counts, or None if the folder is not a session with a log
+    # One session's counts, or None if the folder is not a session with a log. Raises ValueError, saying
+    # which file, when the session's files cannot be read.
     log_path = os.path.join(folder, "impressions.jsonl")
     if not os.path.exists(log_path):
         return None
     with open(log_path, encoding="utf-8") as file:
-        rows = [json.loads(line) for line in file if line.strip()]
+        lines = [line for line in file if line.strip()]
+    rows = []
+    for number, line in enumerate(lines, start=1):
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            # A collector that was cut off can leave half a line at the very end. The rows before it are
+            # whole and are counted. A bad line anywhere else means the file cannot be trusted.
+            if number < len(lines):
+                raise ValueError(f"line {number} of impressions.jsonl cannot be read")
     if not rows:
         return None
     record = {}
     record_path = os.path.join(folder, "session.json")
     if os.path.exists(record_path):
         with open(record_path, encoding="utf-8") as file:
-            record = json.load(file)
+            try:
+                record = json.load(file)
+            except ValueError:
+                raise ValueError("session.json cannot be read")
     first = rows[0]
     label = record.get("account_label") or first.get("account_label")
     serial = (record.get("device") or {}).get("serial") or ""
@@ -63,15 +85,28 @@ def load_session(folder):
     }
 
 
-def load_sessions(folders):
+def load_sessions(folders, unreadable=None):
+    # Every session in these folders, oldest first. One that cannot be read is left out and, if a list is
+    # given as unreadable, added to it as (folder name, what is wrong), so that one damaged session does not
+    # stop every other account being checked.
     sessions = []
     for output_dir in folders:
         for folder in sorted(glob.glob(os.path.join(output_dir, "*"))):
             if os.path.isdir(folder):
-                session = load_session(folder)
+                try:
+                    session = load_session(folder)
+                except (OSError, ValueError) as error:
+                    if unreadable is not None:
+                        unreadable.append((os.path.basename(folder), str(error)))
+                    continue
                 if session is not None:
                     sessions.append(session)
     return sorted(sessions, key=lambda session: session["started"])
+
+
+def same_account(name, asked):
+    # Whether a session's account name is the one asked for, however either was typed
+    return clean_label(name) == clean_label(asked)
 
 
 def per_100(ads, videos):
@@ -144,16 +179,27 @@ def report(sessions, show_sessions=False):
     return starved
 
 
-if __name__ == '__main__':
+def main(arguments=None):
+    # Prints the report. Returns the exit code: 2 when an account's ad rate has dropped, else 0.
     parser = argparse.ArgumentParser(description="Ads per 100 videos for each account, by day")
-    parser.add_argument("--account", default=None, help="only this account label")
+    parser.add_argument("--account", default=None, help="only this account, by its label or by the name this report prints for it")
     parser.add_argument("--sessions", action="store_true", help="also list each session")
     parser.add_argument("--dir", action="append", default=None, help="a folder of session folders (default: src/Output); can be given more than once")
-    args = parser.parse_args()
-    found = load_sessions(args.dir or [OUTPUT_DIR])
+    args = parser.parse_args(arguments)
+    unreadable = []
+    found = load_sessions(args.dir or [OUTPUT_DIR], unreadable)
     if args.account:
-        found = [session for session in found if session["account"] == args.account.strip().lower()]
+        found = [session for session in found if same_account(session["account"], args.account)]
+    starved = []
     if not found:
-        print("No sessions with a log were found.")
+        print("No sessions with a log were found" + (f" for the account {args.account!r}." if args.account else "."))
     else:
-        report(found, show_sessions=args.sessions)
+        starved = report(found, show_sessions=args.sessions)
+    for name, reason in unreadable:
+        print(f"LEFT OUT, could not be read: {name} ({reason}). Its videos and ads are not in the figures above.")
+    return 2 if starved else 0
+
+
+# Test code below
+if __name__ == '__main__':
+    sys.exit(main())

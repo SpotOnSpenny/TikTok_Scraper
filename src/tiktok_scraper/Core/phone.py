@@ -32,7 +32,7 @@ SWIPE_MILLISECONDS = 300
 # Each swipe to the next video is drawn afresh within these limits, so that no two are the same line.
 # Positions are shares of the screen's width and height. The start is kept above the caption (a swipe
 # that began on the caption of a photo post did not move it) and left of the like and comment buttons
-# on the right edge. The line leans slightly left as it rises, as a right thumb's does.
+# on the right edge. The line usually leans left as it rises, as a right thumb's does.
 SWIPE_START_X = (0.45, 0.70)
 SWIPE_START_Y = (0.56, 0.68)
 SWIPE_LENGTH = (0.40, 0.50)
@@ -152,9 +152,9 @@ def choose_phone(serial=None, ask=True):
     return PhoneDevice(serial)
 
 
-def random_swipes_wanted():
-    # SWIPE_RANDOM=0 in src/.env goes back to the same straight swipe every time
-    return (os.environ.get("SWIPE_RANDOM") or "").strip().lower() not in ["0", "false", "no", "off"]
+def setting_is_on(name):
+    # A setting in src/.env that is on unless it is given as 0, false, no or off. Left out or empty, it is on.
+    return (os.environ.get(name) or "").strip().lower() not in ["0", "false", "no", "off"]
 
 
 class PhoneDevice:
@@ -165,7 +165,8 @@ class PhoneDevice:
         # exact swipes of a session can be worked out again. None when swipes are not randomised.
         self.swipe_seed = None
         self.swipe_random = None
-        if random_swipes_wanted():
+        # SWIPE_RANDOM=0 in src/.env goes back to the same straight swipe every time
+        if setting_is_on("SWIPE_RANDOM"):
             self.swipe_seed = swipe_seed if swipe_seed is not None else random.SystemRandom().randrange(2 ** 32)
             self.swipe_random = random.Random(self.swipe_seed)
         self.size = None
@@ -198,7 +199,7 @@ class PhoneDevice:
         self.open_app()
         # Start the live picture of the screen, which is much quicker to look at than a screenshot.
         # PHONE_STREAM=0 in src/.env switches it off; screenshots are also the fallback if it fails.
-        if (os.environ.get("PHONE_STREAM") or "").strip().lower() not in ["0", "false", "no", "off"]:
+        if setting_is_on("PHONE_STREAM"):
             self.stream = ScreenStream([adb_path(), "-s", self.serial])
             self.stream.start()
 

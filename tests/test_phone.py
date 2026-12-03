@@ -158,6 +158,32 @@ def test_read_frame_raises_on_rubbish(adb):
         phone.PhoneDevice("R58M12ABCDE").read_frame()
 
 
+@pytest.mark.parametrize("value, on", [
+    (None, True), ("", True), ("1", True), ("yes", True), ("anything else", True),
+    ("0", False), ("false", False), ("No", False), (" OFF ", False),
+])
+def test_a_setting_is_on_unless_it_is_switched_off(monkeypatch, value, on):
+    # One rule for every on/off setting, so that SWIPE_RANDOM and PHONE_STREAM are switched off the same way
+    if value is None:
+        monkeypatch.delenv("SOME_SETTING", raising=False)
+    else:
+        monkeypatch.setenv("SOME_SETTING", value)
+    assert phone.setting_is_on("SOME_SETTING") is on
+
+
+@pytest.mark.parametrize("value, random_swipes, live_picture", [(None, True, True), ("off", False, False)])
+def test_swipes_and_the_live_picture_are_both_switched_by_that_rule(adb, monkeypatch, value, random_swipes, live_picture):
+    for name in ["SWIPE_RANDOM", "PHONE_STREAM"]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    device = phone.PhoneDevice("R58M12ABCDE")
+    device.prepare()
+    assert (device.swipe_seed is not None) is random_swipes
+    assert (device.stream is not None) is live_picture
+
+
 def test_fixed_swipe_goes_to_this_phone_in_the_middle_of_its_screen(adb, monkeypatch):
     monkeypatch.setenv("SWIPE_RANDOM", "0")
     device = phone.PhoneDevice("R58M12ABCDE")
