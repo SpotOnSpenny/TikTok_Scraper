@@ -19,7 +19,7 @@ from tiktok_scraper.Core.global_vars import monitoring_data
 from tiktok_scraper.Core.selenium_utils import start_webdriver, search_for_ad
 from tiktok_scraper.Core.processing import process_ad, finish_processing
 from tiktok_scraper.Core.logger import start_logging
-from tiktok_scraper.Core import collector, runlog
+from tiktok_scraper.Core import collector, recorder, runlog
 from tiktok_scraper.Core.collector import find_ad, capture_ad, process_ads
 from tiktok_scraper.Core.impression import ImpressionLog
 from tiktok_scraper.Core.phone import choose_phone
@@ -54,16 +54,26 @@ DEMOGRAPHICS = ["4M", "4F", "7F", "6M", "9F", "10M", "18M", "18F"]
 # How the program ends, for whatever started it: 0 the time was up or the operator stopped it,
 # 1 an error that starting again might get past, 2 a wrong or missing setting
 BAD_SETTINGS = 2
+# A session recording is told to end by itself this long after the planned end, in case the collector
+# is killed and never stops it
+RECORDING_MARGIN_SECONDS = 300
 
-def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, serial=None, end_time=None, unattended=False):
+def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, serial=None, end_time=None, unattended=False, record=False, account=None):
     # interface is "web" (browser), "mobile" (BlueStacks window) or "phone" (Android phone over adb).
     # hours, city and demographic are asked for at the keyboard when they are not given. end_time (a
     # datetime) can be given in place of hours. serial picks one of several phones. unattended means
     # nobody is at the keyboard: nothing is asked, and anything missing ends the program instead.
+    # record keeps a video of everything the phone shows during the session, for a person to code afterwards.
+    # account is a label for the TikTok account that is logged in (never its real name), so that the
+    # sessions of one account can be put together afterwards.
     if interface not in ["web", "mobile", "phone"]:
         print("Interface must be web, mobile or phone.")
         quit(BAD_SETTINGS)
     app_interface = interface in ["mobile", "phone"]
+    account = clean_location(account or "") or None
+    if record and interface != "phone":
+        print("Only the phone interface can record the whole session.")
+        quit(BAD_SETTINGS)
     if unattended:
         problems = []
         if interface != "phone":
@@ -228,7 +238,18 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
 
     # Start the session folder and the per-impression log: one row and one stored frame per video
     impression_log = None
+    session_recorder = None
     if app_interface:
+        if record:
+            try:
+                # Checked before the phone is touched, like the screen reader below: a missing recorder
+                # is a set-up fault that starting again will not mend
+                recorder.scrcpy_version()
+            except RuntimeError as e:
+                print(e)
+                print("The session cannot be recorded. Exiting...")
+                runlog.record(output_dir, "session_not_started", reason=f"{type(e).__name__}: {e}", interface=interface, serial=serial)
+                quit(BAD_SETTINGS)
         try:
             # The screen reader is loaded before the phone is touched: if it cannot start, there is no
             # point waking the phone, and starting again would not help
@@ -248,6 +269,13 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
             session_dir = os.path.join(output_dir, session_id)
             os.mkdir(session_dir)
             pandas.DataFrame(columns=["Ad ID", "Demographic", "Location", "FPS", "Found At Index"]).to_csv(os.path.join(session_dir, "Data Key.csv"), index=False)
+            if record:
+                # Started before the first video is read, so every video in the log is also in the recording
+                session_recorder = recorder.SessionRecorder(
+                    device.serial, session_dir,
+                    seconds=(end_time - datetime.datetime.now()).total_seconds() + RECORDING_MARGIN_SECONDS
+                )
+                session_recorder.start()
             session_record = {
                 "session_id": session_id,
                 "started_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -255,6 +283,9 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
                 "planned_end": end_time.astimezone().isoformat(timespec="seconds"),
                 "interface": interface,
                 "demographic": demographic,
+                # "account" in the log's rows is the account that posted each video, so the label of the
+                # account doing the watching has its own name
+                "account_label": account,
                 "location": vpn,
                 "network": network,
                 "computer_network": computer_network,
@@ -265,11 +296,12 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
                 "uploads": collector.uploads_enabled(),
                 "dwell_seconds": collector.DWELL_SECONDS,
                 "unattended": unattended,
+                "recording": session_recorder.record() if session_recorder is not None else None,
                 "device": device_details
             }
             with open(os.path.join(session_dir, "session.json"), "w", encoding="utf-8") as file:
                 json.dump(session_record, file, indent=1)
-            impression_log = ImpressionLog(session_dir, session_id, {"demographic": demographic, "location": vpn})
+            impression_log = ImpressionLog(session_dir, session_id, {"demographic": demographic, "location": vpn, "account_label": account})
         except Exception as e:
             # Anything that goes wrong before the session has begun is written down, and the phone is
             # put back as it was found, so a failed start does not leave it awake with TikTok open
@@ -277,16 +309,20 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
             print("The session could not be started. Exiting...")
             runlog.record(output_dir, "session_not_started", reason=f"{type(e).__name__}: {e}", interface=interface, serial=serial)
             try:
+                if session_recorder is not None:
+                    session_recorder.stop()
                 device.close()
             except Exception as closing_error:
                 print(closing_error)
             quit(1)
         # One line in the run log for the start; the matching line for the end is written however it ends
-        runlog.record(output_dir, "session_start", session_id=session_id, interface=interface, demographic=demographic, location=vpn,
+        runlog.record(output_dir, "session_start", session_id=session_id, interface=interface, demographic=demographic, account_label=account, location=vpn,
                       device=device_details.get("serial") or device_details.get("window_title"), model=device_details.get("model"),
                       tiktok_version=device_details.get("tiktok_version"), collector_commit=session_record["collector_commit"],
                       planned_end=session_record["planned_end"], unattended=unattended)
         print("Session folder: " + session_dir)
+        if session_recorder is not None:
+            print("Recording the whole session to " + os.path.join(session_dir, session_recorder.parts[0]["file"]))
         if not collector.uploads_enabled():
             print("Test mode: recorded ads are kept in the session folder and NOT uploaded to S3 (UPLOAD_ADS is off).")
         if collector.SCREEN_READER == "ui":
@@ -362,6 +398,12 @@ def scrape_tiktok(interface="web", hours=None, city=None, demographic=None, seri
                 "videos": monitoring_data["videos_watched"],
                 "ads": monitoring_data["ads_found"]
             }
+            if session_recorder is not None:
+                # Stopped before the phone is closed, and its record (files, start and end times) kept with the session's
+                try:
+                    ending["recording"] = session_recorder.stop()
+                except Exception as e:
+                    print(e)
             try:
                 runlog.record(output_dir, "session_end", session_id=session_id, reason=end_reason, videos=ending["videos"], ads=ending["ads"])
                 session_record.update(ending)
@@ -395,7 +437,9 @@ if __name__ == '__main__':
     parser.add_argument("--city", default=None, help="the city the collector is physically in")
     parser.add_argument("--demographic", default=None, help="the demographic of the logged-in account: " + ", ".join(DEMOGRAPHICS))
     parser.add_argument("--serial", default=None, help="which phone, when several are plugged in (see adb devices)")
+    parser.add_argument("--account", default=None, help="a label for the logged-in TikTok account, such as a01 (not its real name), recorded with the session")
     parser.add_argument("--unattended", action="store_true", help="ask nothing; stop if a setting is missing or no phone is ready")
+    parser.add_argument("--record", action="store_true", help="also record everything the phone shows, for a person to code afterwards (phone only; needs scrcpy)")
     args = parser.parse_args()
     interface = args.interface or input("Please enter the interface you would like to use (web/mobile/phone): ")
     until = None
@@ -407,4 +451,4 @@ if __name__ == '__main__':
         except ValueError:
             print("--until must be a date and time such as 2026-12-01T15:30:00.")
             quit(BAD_SETTINGS)
-    scrape_tiktok(interface, hours=args.hours, city=args.city, demographic=args.demographic, serial=args.serial, end_time=until, unattended=args.unattended)
+    scrape_tiktok(interface, hours=args.hours, city=args.city, demographic=args.demographic, serial=args.serial, end_time=until, unattended=args.unattended, record=args.record, account=args.account)

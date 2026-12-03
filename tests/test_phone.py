@@ -158,18 +158,54 @@ def test_read_frame_raises_on_rubbish(adb):
         phone.PhoneDevice("R58M12ABCDE").read_frame()
 
 
-def test_swipe_goes_to_this_phone_in_the_middle_of_its_screen(adb):
+def test_fixed_swipe_goes_to_this_phone_in_the_middle_of_its_screen(adb, monkeypatch):
+    monkeypatch.setenv("SWIPE_RANDOM", "0")
     device = phone.PhoneDevice("R58M12ABCDE")
     device.size = (1080, 2400)
-    assert device.swipe_up() == {"x": 540, "y_start": 1800, "y_end": 600, "duration_ms": 300}
+    assert device.swipe_seed is None
+    assert device.swipe_up() == {"x": 540, "y_start": 1800, "x_end": 540, "y_end": 600, "duration_ms": 300}
     assert adb.calls[-1] == ["-s", "R58M12ABCDE", "shell", "input swipe 540 1800 540 600 300"]
 
 
-def test_swipe_reads_the_screen_size_first_if_it_is_not_known(adb):
+def test_swipe_reads_the_screen_size_first_if_it_is_not_known(adb, monkeypatch):
+    monkeypatch.setenv("SWIPE_RANDOM", "0")
     adb.answers["screencap"] = raw_screenshot(720, 1600)
     device = phone.PhoneDevice("R58M12ABCDE")
     assert device.swipe_up()["x"] == 360
     assert adb.calls[-1][-1] == "input swipe 360 1200 360 400 300"
+
+
+def test_swipes_vary_and_stay_clear_of_the_buttons_and_the_caption(adb, monkeypatch):
+    monkeypatch.delenv("SWIPE_RANDOM", raising=False)
+    device = phone.PhoneDevice("R58M12ABCDE", swipe_seed=7)
+    device.size = (1080, 2400)
+    swipes = [device.swipe_up() for _ in range(300)]
+    assert len({tuple(swipe.values()) for swipe in swipes}) > 290, "the swipes should not repeat"
+    for swipe in swipes:
+        # Left of the like, comment and share buttons on the right edge, and not at the left edge either
+        assert 0.44 * 1080 <= swipe["x"] <= 0.71 * 1080
+        assert 0.38 * 1080 <= swipe["x_end"] <= 0.73 * 1080
+        # Starts above the caption and the navigation bar, and travels far enough to bring the next video on
+        assert 0.55 * 2400 <= swipe["y_start"] <= 0.69 * 2400
+        assert 0.39 * 2400 <= swipe["y_start"] - swipe["y_end"] <= 0.51 * 2400
+        assert swipe["y_end"] >= 0.05 * 2400
+        assert 220 <= swipe["duration_ms"] <= 380
+    # What is logged is exactly what was sent to the phone
+    last = swipes[-1]
+    assert adb.calls[-1][-1] == f"input swipe {last['x']} {last['y_start']} {last['x_end']} {last['y_end']} {last['duration_ms']}"
+
+
+def test_the_seed_gives_the_same_swipes_again_and_is_in_the_record(adb, monkeypatch):
+    monkeypatch.delenv("SWIPE_RANDOM", raising=False)
+    first, second, other = (phone.PhoneDevice("R58M12ABCDE", swipe_seed=seed) for seed in (11, 11, 12))
+    for device in (first, second, other):
+        device.size = (1080, 2400)
+    first_swipes = [first.swipe_up() for _ in range(5)]
+    assert first_swipes == [second.swipe_up() for _ in range(5)]
+    assert first_swipes != [other.swipe_up() for _ in range(5)]
+    assert first.describe()["swipe_seed"] == 11
+    # With no seed given, each session draws its own
+    assert phone.PhoneDevice("R58M12ABCDE").swipe_seed != phone.PhoneDevice("R58M12ABCDE").swipe_seed
 
 
 def test_refresh_presses_back_and_trim_does_nothing(adb):
@@ -321,9 +357,9 @@ def test_describe_reads_model_and_tiktok_version(adb):
         "wm size": b"Physical size: 1080x2400\n",
         "dumpsys package com.zhiliaoapp.musically": b"  Packages:\n    versionCode=2023700030\n    versionName=37.0.3\n"
     })
-    details = phone.PhoneDevice("R58M12ABCDE").describe()
+    details = phone.PhoneDevice("R58M12ABCDE", swipe_seed=5).describe()
     assert details == {
-        "device_kind": "phone", "serial": "R58M12ABCDE", "model": "SM-A536W", "manufacturer": "samsung",
+        "device_kind": "phone", "serial": "R58M12ABCDE", "swipe_seed": 5, "model": "SM-A536W", "manufacturer": "samsung",
         "android_version": "13", "screen_size": "Physical size: 1080x2400",
         "tiktok_package": "com.zhiliaoapp.musically", "tiktok_version": "37.0.3"
     }

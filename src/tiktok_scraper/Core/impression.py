@@ -213,12 +213,14 @@ class ImpressionLog:
     # held in memory and its row is written when the next read confirms it was left, or
     # when the session ends. Each row is flushed to disk as it is written.
 
-    def __init__(self, session_dir, session_id, meta=None):
+    def __init__(self, session_dir, session_id, meta=None, file_name="impressions.jsonl", frames_folder="frames"):
+        # file_name and frames_folder are only changed for a log that is not the collector's own, such as
+        # the detector run over a recording afterwards
         self.session_dir = session_dir
         self.session_id = session_id
         self.meta = dict(meta or {})
-        self.path = os.path.join(session_dir, "impressions.jsonl")
-        self.frames_dir = os.path.join(session_dir, "frames")
+        self.path = os.path.join(session_dir, file_name)
+        self.frames_dir = os.path.join(session_dir, frames_folder)
         os.makedirs(self.frames_dir, exist_ok=True)
         self.index = 0
         self.current = None

@@ -6,6 +6,8 @@ AWS_SECRET_ACCESS_KEY = ""
 S3_BUCKET = ""
 # Path to adb.exe (Android platform-tools) if it is not on the PATH; only needed for the phone interface
 ADB_PATH = ""
+# Path to scrcpy.exe if it is not on the PATH; only needed to record whole sessions (--record)
+SCRCPY_PATH = ""
 # Screen reading. OCR_ENGINE is rapidocr (fast, default when installed) or easyocr.
 # Each video is watched for at least DWELL_SECONDS and read at least READS_PER_VIDEO times.
 OCR_ENGINE = ""
@@ -20,3 +22,6 @@ DWELL_SECONDS = ""
 UPLOAD_ADS = ""
 # The phone's screen is watched as live video. Set PHONE_STREAM to 0 to use screenshots instead (slower).
 PHONE_STREAM = ""
+# Each swipe to the next video is drawn afresh (start point, length, lean and speed). Set SWIPE_RANDOM to 0
+# for the same straight swipe every time.
+SWIPE_RANDOM = ""
